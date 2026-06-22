@@ -1,0 +1,32 @@
+[package]
+name = "solvent-contract"
+version = "0.0.0"
+edition = "2021"
+description = "Soroban verifier contract: verifies the RISC Zero receipt, stores the attestation, answers read + inclusion queries."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# `alloc` registers soroban-sdk's bump-pointer global allocator for wasm32. The
+# shared `solvent-crypto` pulls in ark-bn254, whose field arithmetic allocates on
+# the heap, so the contract needs a global allocator to link for wasm32v1-none.
+soroban-sdk = { version = "26", features = ["alloc"] }
+# Single source of truth for Poseidon2 + the Merkle-sum tree, shared with the
+# guest. `check_inclusion` recomputes the path with THIS crate, so the contract's
+# hash is byte-for-byte the guest's hash (the "identical parameters" hard rule).
+# no_std, so it compiles to wasm32v1-none alongside the contract.
+solvent-crypto = { path = "../crypto" }
+
+[dev-dependencies]
+soroban-sdk = { version = "26", features = ["testutils"] }
+
+[profile.release]
+opt-level = "z"
+overflow-checks = true
+debug = 0
+strip = "symbols"
+debug-assertions = false
+panic = "abort"
+codegen-units = 1
+lto = true

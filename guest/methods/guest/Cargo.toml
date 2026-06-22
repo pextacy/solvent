@@ -1,0 +1,13 @@
+[package]
+name = "solvent-guest"
+version = "0.0.0"
+edition = "2021"
+description = "RISC Zero guest: Poseidon2 Merkle-sum tree, non-negative leaves, coverage proof, public outputs."
+
+[dependencies]
+risc0-zkvm = { version = "3.0", default-features = false, features = ["std"] }
+solvent-crypto = { path = "../../../crypto" }
+
+[[bin]]
+name = "solvent-guest"
+path = "src/main.rs"

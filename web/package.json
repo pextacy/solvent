@@ -1,0 +1,26 @@
+{
+  "name": "solvent-web",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Solvent web app: attestation view + customer inclusion check (Next.js App Router).",
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "lint": "next lint",
+    "db:schema": "node -e \"require('fs')\" && echo 'apply web/db/schema.sql to your Neon database, then load web/db/seed.sql'"
+  },
+  "dependencies": {
+    "@neondatabase/serverless": "^0.10.4",
+    "@stellar/stellar-sdk": "^13.1.0",
+    "next": "^15.1.6",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.7",
+    "@types/react": "^19.0.7",
+    "@types/react-dom": "^19.0.3",
+    "typescript": "^5.7.3"
+  }
+}

@@ -1,0 +1,27 @@
+# Rust build output
+/target
+**/target
+*.wasm
+
+# Cargo.lock IS committed: the contract pins the guest image id, so reproducible
+# dependency versions (and thus a reproducible guest ELF) are load-bearing here.
+# Do not ignore Cargo.lock.
+
+# Stellar CLI local state (holds signing keys — never commit)
+.stellar/
+
+# Secrets / env
+.env
+.env.local
+
+# Node
+node_modules/
+
+# Generated / runtime artifacts (reproducible from the seed or a script run)
+**/logs/
+*.log
+/ledger/data/
+/web/db/seed.sql
+
+# OS
+.DS_Store

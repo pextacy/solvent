@@ -1,0 +1,11 @@
+[package]
+name = "solvent-methods"
+version = "0.0.0"
+edition = "2021"
+description = "RISC Zero methods crate: embeds the compiled guest ELF and its image id."
+
+[build-dependencies]
+risc0-build = "3.0"
+
+[package.metadata.risc0]
+methods = ["guest"]

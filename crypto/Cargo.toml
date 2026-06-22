@@ -1,0 +1,25 @@
+[package]
+name = "solvent-crypto"
+version = "0.0.0"
+edition = "2021"
+description = "Pinned Poseidon2-over-BN254 parameters, Merkle-sum tree, and shared guest IO types. Single source of truth for the guest and the contract."
+
+# Runtime deps are no_std so the RISC Zero guest can compile this crate to
+# riscv32im. The Poseidon2 round constants are extracted from the `zkhash`
+# reference at build time (build-dependency, host-only) — never hand-transcribed.
+[dependencies]
+ark-bn254 = { version = "0.4", default-features = false, features = ["scalar_field"] }
+ark-ff = { version = "0.4", default-features = false }
+serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
+
+[build-dependencies]
+zkhash = "0.2"
+ark-ff = "0.4"
+
+[dev-dependencies]
+zkhash = "0.2"
+ark-ff = "0.4"
+
+[lib]
+name = "solvent_crypto"
+path = "src/lib.rs"

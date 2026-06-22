@@ -1,0 +1,9 @@
+[package]
+name = "solvent-ledger"
+version = "0.0.0"
+edition = "2021"
+description = "Customer ledger generator. The customer ledger is generated, not drawn from real customers."
+
+[[bin]]
+name = "gen-ledger"
+path = "src/main.rs"

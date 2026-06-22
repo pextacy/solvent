@@ -1,0 +1,5 @@
+# Solvent reserve accounts (real Stellar testnet). R = sum of native balances.
+# Created + friendbot-funded 2026-06-22. Anyone can re-read these at the recorded ledger sequence.
+GDZWVFYIWVUPYCEBZCZ5KYJVDHXW4OYYJWJJ5LKERH6HIFL6ICK4GWK5
+GDXAIEZUU6RAFESROYQ5GKAWK3SHCAQ2NR63GP57UL5CRNKMSQ3ZTWLC
+GA2MKNEQDYT5QKQ2AFP7WPUFL4WDIUE5MO75BGE2VZ4FSNETUJEOY344
