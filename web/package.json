@@ -8,7 +8,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "next lint",
-    "db:schema": "node -e \"require('fs')\" && echo 'apply web/db/schema.sql to your Neon database, then load web/db/seed.sql'"
+    "db:schema": "echo 'apply web/db/schema.sql to your Neon database, then load web/db/seed.sql'"
   },
   "dependencies": {
     "@neondatabase/serverless": "^0.10.4",

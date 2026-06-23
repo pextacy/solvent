@@ -99,9 +99,9 @@ fn build_input(args: &[String]) -> Result<GuestInput> {
     // Otherwise fall back to a covering margin for local development.
     let (reserve_total, reserve_sequence) = if let Some(rfile) = arg_str(args, "--reserves") {
         let r = reserves::read_reserves(&rfile)?;
-        println!("live reserve read @ ledger sequence {}:", r.sequence);
-        for (a, bal) in &r.per_account {
-            println!("  {a}  {bal} stroops");
+        println!("live reserve read bound @ ledger sequence {}:", r.sequence);
+        for (a, bal, modified) in &r.per_account {
+            println!("  {a}  {bal} stroops (last modified @ ledger {modified})");
         }
         (r.total, r.sequence)
     } else {
@@ -456,9 +456,13 @@ fn write_insert(sql: &mut String, header: &str, values: impl Iterator<Item = Str
 fn cmd_reserves(args: &[String]) -> Result<()> {
     let path = arg_str(args, "--reserves").ok_or_else(|| anyhow!("--reserves <file> required"))?;
     let r = reserves::read_reserves(&path)?;
-    println!("live reserve read @ ledger sequence {}:", r.sequence);
-    for (a, bal) in &r.per_account {
-        println!("  {a}  {} XLM ({} stroops)", bal / 10_000_000, bal);
+    println!("live reserve read bound @ ledger sequence {}:", r.sequence);
+    for (a, bal, modified) in &r.per_account {
+        println!(
+            "  {a}  {} XLM ({} stroops) (last modified @ ledger {modified})",
+            bal / 10_000_000,
+            bal
+        );
     }
     println!("R = {} stroops ({} XLM)", r.total, r.total / 10_000_000);
     Ok(())
@@ -469,6 +473,146 @@ fn cmd_reserves(args: &[String]) -> Result<()> {
 fn cmd_image_id() -> Result<()> {
     println!("{}", hex(Digest::from(SOLVENT_GUEST_ID).as_bytes()));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|x| x.to_string()).collect()
+    }
+
+    // --------------------------------- hex -------------------------------------
+
+    #[test]
+    fn hex_empty() {
+        assert_eq!(hex(&[]), "");
+    }
+
+    #[test]
+    fn hex_single_bytes() {
+        assert_eq!(hex(&[0x00]), "00");
+        assert_eq!(hex(&[0x0f]), "0f");
+        assert_eq!(hex(&[0xff]), "ff");
+        assert_eq!(hex(&[0xab]), "ab");
+    }
+
+    #[test]
+    fn hex_multiple_bytes_preserves_order_and_padding() {
+        assert_eq!(hex(&[0xab, 0x01, 0x00, 0xff]), "ab0100ff");
+    }
+
+    #[test]
+    fn hex_length_is_two_per_byte() {
+        assert_eq!(hex(&[0u8; 32]).len(), 64);
+    }
+
+    // ------------------------------ arg parsing --------------------------------
+
+    #[test]
+    fn arg_u64_reads_value_after_key() {
+        assert_eq!(arg_u64(&s(&["--count", "42"]), "--count"), Some(42));
+    }
+
+    #[test]
+    fn arg_u64_absent_is_none() {
+        assert_eq!(arg_u64(&s(&["--other", "1"]), "--count"), None);
+    }
+
+    #[test]
+    fn arg_u64_non_numeric_is_none() {
+        assert_eq!(arg_u64(&s(&["--count", "abc"]), "--count"), None);
+    }
+
+    #[test]
+    fn arg_u64_key_at_end_is_none() {
+        assert_eq!(arg_u64(&s(&["--count"]), "--count"), None);
+    }
+
+    #[test]
+    fn arg_u64_picks_first_occurrence() {
+        assert_eq!(arg_u64(&s(&["--seq", "5", "--seq", "9"]), "--seq"), Some(5));
+    }
+
+    #[test]
+    fn arg_str_reads_and_absent() {
+        assert_eq!(arg_str(&s(&["--ledger", "a.csv"]), "--ledger"), Some("a.csv".to_string()));
+        assert_eq!(arg_str(&s(&["--x", "y"]), "--ledger"), None);
+    }
+
+    #[test]
+    fn has_flag_detects_presence() {
+        assert!(has_flag(&s(&["--groth16"]), "--groth16"));
+        assert!(!has_flag(&s(&["--other"]), "--groth16"));
+    }
+
+    // ------------------------------ read_ledger --------------------------------
+
+    fn write_temp(name: &str, contents: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
+    #[test]
+    fn read_ledger_assigns_zero_based_ids_and_parses_balances() {
+        let p = write_temp(
+            "solvent_test_basic.csv",
+            "customer_id,balance\ncust-0,10\ncust-1,20\ncust-2,30\n",
+        );
+        let entries = read_ledger(p.to_str().unwrap()).unwrap();
+        std::fs::remove_file(&p).ok();
+        assert_eq!(entries.len(), 3);
+        assert_eq!((entries[0].id, entries[0].balance), (0, 10));
+        assert_eq!((entries[1].id, entries[1].balance), (1, 20));
+        assert_eq!((entries[2].id, entries[2].balance), (2, 30));
+    }
+
+    #[test]
+    fn read_ledger_skips_header_and_blank_lines() {
+        let p = write_temp(
+            "solvent_test_blanks.csv",
+            "customer_id,balance\n\ncust-0,5\n\n  \ncust-1,7\n",
+        );
+        let entries = read_ledger(p.to_str().unwrap()).unwrap();
+        std::fs::remove_file(&p).ok();
+        // Ids stay contiguous over data rows only (blank lines do not consume ids).
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].id, 0);
+        assert_eq!(entries[1].id, 1);
+    }
+
+    #[test]
+    fn read_ledger_accepts_negative_balance_for_guest_to_reject() {
+        // The host does not reject negatives; the signed balance reaches the
+        // guest's non-negative constraint. (Only `export` refuses negatives.)
+        let p = write_temp("solvent_test_neg.csv", "customer_id,balance\ncust-0,-5\n");
+        let entries = read_ledger(p.to_str().unwrap()).unwrap();
+        std::fs::remove_file(&p).ok();
+        assert_eq!(entries[0].balance, -5);
+    }
+
+    #[test]
+    fn read_ledger_empty_is_error() {
+        let p = write_temp("solvent_test_empty.csv", "customer_id,balance\n");
+        let res = read_ledger(p.to_str().unwrap());
+        std::fs::remove_file(&p).ok();
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn read_ledger_malformed_row_is_error() {
+        let p = write_temp("solvent_test_malformed.csv", "customer_id,balance\nnocomma\n");
+        let res = read_ledger(p.to_str().unwrap());
+        std::fs::remove_file(&p).ok();
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn read_ledger_missing_file_is_error() {
+        assert!(read_ledger("/nonexistent/path/solvent_nope.csv").is_err());
+    }
 }
 
 fn main() -> Result<()> {

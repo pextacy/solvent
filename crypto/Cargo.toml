@@ -19,6 +19,7 @@ ark-ff = "0.4"
 [dev-dependencies]
 zkhash = "0.2"
 ark-ff = "0.4"
+serde_json = "1"
 
 [lib]
 name = "solvent_crypto"

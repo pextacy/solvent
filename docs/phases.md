@@ -316,9 +316,12 @@ The reserve side is real and bound to live balances; never asserted.
   funded, listed in `ledger/reserves.txt`
   (`GDZW…`, `GDXA…`, `GA2M…`).
 - **Live read (measured):** `solvent reserves` reads each account's native
-  balance from Horizon at the latest ledger sequence and sums them —
-  R = 300,000,000,000 stroops (30,000 XLM) at ledger sequence ~3,213,085.
-  Parsed as integer stroops (no floating point).
+  balance from Horizon and sums them — R = 300,000,000,000 stroops (30,000 XLM)
+  at ledger sequence ~3,213,085. Parsed as integer stroops (no floating point).
+  The bound ledger sequence is read *after* the balances (so it is an upper bound
+  on every read), and each account's `last_modified_ledger` is captured so an
+  auditor can confirm R is reproducible at that sequence — the read is rejected if
+  a reserve account was modified after the recorded sequence.
 - **Bound into the proof:** `solvent exec --ledger … --reserves
   ledger/reserves.txt` feeds the live `R` and the ledger sequence into the guest
   as authenticated inputs; the guest commits `reserve_sequence` in the journal,
@@ -461,6 +464,32 @@ honestly, and submit.
 - A negative-balance leaf blocks proof generation.
 - The walkthrough shows the full flow; the README is honest about real vs.
   generated inputs and the repo is clean. (Milestones M5, M6.)
+
+### Status — hardening reproducible; heavy run gated (2026-06-23)
+The security properties are re-checkable on any machine with no proving; the
+final end-to-end run stays deferred (and is now gated so it never runs by
+accident on the dev machine).
+
+- **Hardening (M5), reproducible offline** via `scripts/phase6/run_phase6.sh`:
+  1. the shared Poseidon2 reproduces the build-blocking test vector (guest ==
+     contract hash, by construction);
+  2. a **negative-balance leaf blocks proof generation** — the guest asserts
+     `balance >= 0` and the executor fails before any STARK work, so no proof can
+     be produced (the under-reporting defense);
+  3. an **excluded / wrong-balance leaf returns `false`** from `check_inclusion`
+     while a committed leaf returns `true` — the contract's real submit +
+     check_inclusion path against a mock verifier.
+- **Final end-to-end run — still deferred, now gated.** Part B of the script
+  (real STARK + Groth16 proof over the live reserves, submitted on-chain) is
+  behind `RUN_E2E=1` and OFF by default; CPU proving is ~hours on an M3 and the
+  Groth16 wrap needs Docker. The host calls risc0's `default_prover()`, which
+  honors `RISC0_PROVER` — set `RISC0_PROVER=bonsai` (+ `BONSAI_API_*`) to prove
+  off the local machine with no code change.
+- **Deferred to that run:** the on-chain attestation over the live reserves, the
+  10k-account measured timing for the README, and the walkthrough recording.
+  The contract `APP_ID` in `scripts/deployments.env` predates the Phase 3 pinning
+  change — redeploy with `DEPLOY=1 scripts/phase3/run_phase3.sh` as part of the
+  final pass.
 
 ---
 

@@ -442,6 +442,12 @@ impl PublicOutputs {
     }
 }
 
+/// Compile-time guard: the canonical journal length MUST stay 45 — the value the
+/// Soroban contract hard-codes as `JOURNAL_LEN`. If anyone changes the layout
+/// without updating the contract, this fails to compile rather than diverging
+/// silently on-chain.
+const _: () = assert!(PublicOutputs::LEN == 45);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -528,5 +534,571 @@ mod tests {
         let v = test_vector();
         assert_ne!(v, [0u8; 32]);
         assert_eq!(v, test_vector());
+    }
+
+    // ----------------------------- field encoding -----------------------------
+
+    fn be(low: u64) -> [u8; 32] {
+        let mut b = [0u8; 32];
+        b[24..32].copy_from_slice(&low.to_be_bytes());
+        b
+    }
+
+    #[test]
+    fn fr_be_roundtrip_small_values() {
+        for v in [0u64, 1, 2, 255, 256, 1_000_000, u64::MAX] {
+            let f = Fr::from(v);
+            let bytes = fr_to_be_bytes(&f);
+            assert_eq!(fr_from_be_bytes(&bytes), f, "roundtrip for {v}");
+        }
+    }
+
+    #[test]
+    fn fr_to_be_bytes_is_big_endian() {
+        // 1 lands in the least-significant (last) byte.
+        assert_eq!(fr_to_be_bytes(&Fr::from(1u64)), be(1));
+        // 256 = 0x0100 occupies the two least-significant bytes.
+        let mut want = [0u8; 32];
+        want[30] = 1;
+        assert_eq!(fr_to_be_bytes(&Fr::from(256u64)), want);
+    }
+
+    #[test]
+    fn fr_to_be_bytes_zero_is_all_zero() {
+        assert_eq!(fr_to_be_bytes(&Fr::from(0u64)), [0u8; 32]);
+    }
+
+    #[test]
+    fn fr_from_be_bytes_reduces_mod_order_without_panic() {
+        // All-ones exceeds the BN254 scalar modulus; decoding must reduce (not
+        // panic) and produce a canonical element that re-encodes stably.
+        let reduced = fr_from_be_bytes(&[0xff; 32]);
+        let canon = fr_to_be_bytes(&reduced);
+        assert_eq!(fr_from_be_bytes(&canon), reduced);
+        // The reduced canonical form is strictly smaller than the raw input.
+        assert!(canon < [0xff; 32]);
+    }
+
+    #[test]
+    fn fr_be_bytes_are_canonical_under_32_bytes() {
+        // Encoding always fills exactly 32 bytes, left-zero-padded.
+        assert_eq!(fr_to_be_bytes(&Fr::from(5u64)).len(), 32);
+    }
+
+    // ------------------------------ permutation --------------------------------
+
+    #[test]
+    fn permutation_is_deterministic() {
+        let p = Poseidon2::new();
+        let a = p.permutation([Fr::from(3u64), Fr::from(5u64), Fr::from(7u64)]);
+        let b = p.permutation([Fr::from(3u64), Fr::from(5u64), Fr::from(7u64)]);
+        assert_eq!(fr_to_be_bytes(&a[0]), fr_to_be_bytes(&b[0]));
+        assert_eq!(fr_to_be_bytes(&a[1]), fr_to_be_bytes(&b[1]));
+        assert_eq!(fr_to_be_bytes(&a[2]), fr_to_be_bytes(&b[2]));
+    }
+
+    #[test]
+    fn permutation_matches_zkhash_for_several_inputs() {
+        let zk = ZkPoseidon2::new(&POSEIDON2_BN256_PARAMS);
+        let ours = Poseidon2::new();
+        let cases: [[u64; 3]; 5] = [
+            [0, 0, 0],
+            [1, 0, 0],
+            [7, 11, 13],
+            [1_000_000, 999_999, 1],
+            [u64::MAX, 12345, 678],
+        ];
+        for c in cases {
+            let zk_out =
+                zk.permutation(&[FpBN256::from(c[0]), FpBN256::from(c[1]), FpBN256::from(c[2])]);
+            let our_out = ours.permutation([Fr::from(c[0]), Fr::from(c[1]), Fr::from(c[2])]);
+            for i in 0..3 {
+                assert_eq!(zk_be(&zk_out[i]), fr_to_be_bytes(&our_out[i]), "case {c:?} lane {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn permutation_changes_with_input() {
+        let p = Poseidon2::new();
+        let a = p.permutation([Fr::from(1u64), Fr::from(2u64), Fr::from(0u64)]);
+        let b = p.permutation([Fr::from(2u64), Fr::from(1u64), Fr::from(0u64)]);
+        assert_ne!(fr_to_be_bytes(&a[0]), fr_to_be_bytes(&b[0]));
+    }
+
+    #[test]
+    #[allow(clippy::assertions_on_constants)] // intentional guards on build-generated constants
+    fn round_constants_partition_correctly() {
+        // The three round phases must cover exactly ROUNDS rounds with a
+        // non-empty partial phase in the middle.
+        assert!(ROUNDS_F_BEGIN > 0);
+        assert!(ROUNDS_P > 0);
+        assert!(ROUNDS_F_BEGIN + ROUNDS_P < ROUNDS);
+        assert_eq!(RC.len(), ROUNDS);
+        assert_eq!(T, 3);
+        // Beginning and ending full rounds are symmetric (R_F split in half).
+        let ending = ROUNDS - (ROUNDS_F_BEGIN + ROUNDS_P);
+        assert_eq!(ROUNDS_F_BEGIN, ending);
+    }
+
+    // -------------------------------- hash2 ------------------------------------
+
+    #[test]
+    fn hash2_is_deterministic() {
+        let p = Poseidon2::new();
+        assert_eq!(
+            fr_to_be_bytes(&p.hash2(Fr::from(3u64), Fr::from(9u64))),
+            fr_to_be_bytes(&p.hash2(Fr::from(3u64), Fr::from(9u64)))
+        );
+    }
+
+    #[test]
+    fn hash2_is_order_sensitive() {
+        let p = Poseidon2::new();
+        assert_ne!(
+            fr_to_be_bytes(&p.hash2(Fr::from(1u64), Fr::from(2u64))),
+            fr_to_be_bytes(&p.hash2(Fr::from(2u64), Fr::from(1u64)))
+        );
+    }
+
+    #[test]
+    fn hash2_distinct_inputs_distinct_outputs() {
+        let p = Poseidon2::new();
+        let mut seen = std::collections::HashSet::new();
+        for a in 0u64..8 {
+            for b in 0u64..8 {
+                let h = fr_to_be_bytes(&p.hash2(Fr::from(a), Fr::from(b)));
+                assert!(seen.insert(h), "collision at ({a},{b})");
+            }
+        }
+    }
+
+    // ------------------------------ build_root ---------------------------------
+
+    #[test]
+    fn build_root_empty_is_zero() {
+        let p = Poseidon2::new();
+        let (root, sum) = build_root(&p, &[]);
+        assert_eq!(root, fr_to_be_bytes(&Fr::from(0u64)));
+        assert_eq!(sum, 0);
+    }
+
+    #[test]
+    fn build_root_single_leaf_is_leaf_hash() {
+        let p = Poseidon2::new();
+        let (root, sum) = build_root(&p, &[(0, 42)]);
+        assert_eq!(root, fr_to_be_bytes(&p.hash2(Fr::from(0u64), Fr::from(42u64))));
+        assert_eq!(sum, 42);
+    }
+
+    #[test]
+    fn build_root_sum_equals_total_for_various_sizes() {
+        let p = Poseidon2::new();
+        for n in [1usize, 2, 3, 4, 7, 8, 16, 31] {
+            let leaves: Vec<(u64, u64)> = (0..n as u64).map(|i| (i, i * 3 + 1)).collect();
+            let want: u64 = leaves.iter().map(|(_, b)| b).sum();
+            let (_root, sum) = build_root(&p, &leaves);
+            assert_eq!(sum, want, "n={n}");
+        }
+    }
+
+    #[test]
+    fn build_root_padding_equals_explicit_zero_leaves() {
+        let p = Poseidon2::new();
+        // 3 leaves padded to 4 must equal 4 leaves where the 4th is the (0,0) leaf.
+        let three = [(0u64, 1u64), (1, 2), (2, 3)];
+        let four = [(0u64, 1u64), (1, 2), (2, 3), (0, 0)];
+        assert_eq!(build_root(&p, &three).0, build_root(&p, &four).0);
+    }
+
+    #[test]
+    fn build_root_is_order_sensitive() {
+        let p = Poseidon2::new();
+        let a = build_root(&p, &[(0, 5), (1, 7)]);
+        let b = build_root(&p, &[(1, 7), (0, 5)]);
+        assert_ne!(a.0, b.0);
+    }
+
+    #[test]
+    fn build_root_distinct_leaf_sets_distinct_roots() {
+        let p = Poseidon2::new();
+        let a = build_root(&p, &[(0, 5), (1, 7)]).0;
+        let b = build_root(&p, &[(0, 5), (1, 8)]).0;
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn build_root_is_nonzero_for_nonempty() {
+        let p = Poseidon2::new();
+        assert_ne!(build_root(&p, &[(0, 0)]).0, [0u8; 32]);
+    }
+
+    // ------------------------------ build_levels -------------------------------
+
+    #[test]
+    fn build_levels_empty_is_empty() {
+        let p = Poseidon2::new();
+        assert!(build_levels(&p, &[]).is_empty());
+    }
+
+    #[test]
+    fn build_levels_single_leaf_is_one_level() {
+        let p = Poseidon2::new();
+        let levels = build_levels(&p, &[(0, 9)]);
+        assert_eq!(levels.len(), 1);
+        assert_eq!(levels[0].len(), 1);
+    }
+
+    #[test]
+    fn build_levels_leaf_level_padded_to_power_of_two() {
+        let p = Poseidon2::new();
+        for (n, pad) in [(3usize, 4usize), (5, 8), (8, 8), (9, 16)] {
+            let leaves: Vec<(u64, u64)> = (0..n as u64).map(|i| (i, i)).collect();
+            assert_eq!(build_levels(&p, &leaves)[0].len(), pad, "n={n}");
+        }
+    }
+
+    #[test]
+    fn build_levels_top_is_single_root() {
+        let p = Poseidon2::new();
+        let leaves: Vec<(u64, u64)> = (0..13u64).map(|i| (i, i + 1)).collect();
+        let levels = build_levels(&p, &leaves);
+        assert_eq!(levels.last().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn build_levels_internal_sum_is_children_sum() {
+        let p = Poseidon2::new();
+        let leaves: Vec<(u64, u64)> = (0..8u64).map(|i| (i, i * 10 + 1)).collect();
+        let levels = build_levels(&p, &leaves);
+        for w in 1..levels.len() {
+            for (i, node) in levels[w].iter().enumerate() {
+                let l = levels[w - 1][2 * i].sum;
+                let r = levels[w - 1][2 * i + 1].sum;
+                assert_eq!(node.sum, l + r, "level {w} node {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn build_levels_level_count_is_log2_plus_one() {
+        let p = Poseidon2::new();
+        // 8 leaves -> levels at sizes 8,4,2,1 == 4 levels.
+        let leaves: Vec<(u64, u64)> = (0..8u64).map(|i| (i, 1)).collect();
+        assert_eq!(build_levels(&p, &leaves).len(), 4);
+    }
+
+    #[test]
+    fn build_levels_root_matches_build_root_for_many_sizes() {
+        let p = Poseidon2::new();
+        for n in [1usize, 2, 3, 6, 8, 15, 17] {
+            let leaves: Vec<(u64, u64)> = (0..n as u64).map(|i| (i, i * 2 + 5)).collect();
+            let (root, _) = build_root(&p, &leaves);
+            let levels = build_levels(&p, &leaves);
+            assert_eq!(levels.last().unwrap()[0].hash, root, "n={n}");
+            assert_eq!(levels.last().unwrap()[0].sum, leaves.iter().map(|(_, b)| b).sum::<u64>());
+        }
+    }
+
+    // ---------------------------- inclusion paths ------------------------------
+
+    #[test]
+    fn inclusion_path_empty_tree_is_none() {
+        assert!(inclusion_path(&[], 0).is_none());
+    }
+
+    #[test]
+    fn inclusion_path_out_of_range_is_none() {
+        let p = Poseidon2::new();
+        let levels = build_levels(&p, &[(0, 1), (1, 2), (2, 3)]);
+        // Padded leaf count is 4; index 4+ is out of the original range too.
+        assert!(inclusion_path(&levels, 4).is_none());
+        assert!(inclusion_path(&levels, 100).is_none());
+    }
+
+    #[test]
+    fn inclusion_path_length_is_levels_minus_one() {
+        let p = Poseidon2::new();
+        let leaves: Vec<(u64, u64)> = (0..8u64).map(|i| (i, i + 1)).collect();
+        let levels = build_levels(&p, &leaves);
+        let path = inclusion_path(&levels, 0).unwrap();
+        assert_eq!(path.len(), levels.len() - 1);
+    }
+
+    #[test]
+    fn inclusion_path_side_flags_follow_index_parity() {
+        let p = Poseidon2::new();
+        let leaves: Vec<(u64, u64)> = (0..8u64).map(|i| (i, i + 1)).collect();
+        let levels = build_levels(&p, &leaves);
+        // Leaf 0 is the left child at every level on its way up.
+        let p0 = inclusion_path(&levels, 0).unwrap();
+        assert!(p0.iter().all(|s| s.current_is_left));
+        // Leaf 7 (binary 111) is the right child at every level.
+        let p7 = inclusion_path(&levels, 7).unwrap();
+        assert!(p7.iter().all(|s| !s.current_is_left));
+    }
+
+    #[test]
+    fn root_from_path_recomputes_for_every_leaf_many_sizes() {
+        let p = Poseidon2::new();
+        for n in [1usize, 2, 3, 5, 8, 16, 20] {
+            let leaves: Vec<(u64, u64)> = (0..n as u64).map(|i| (i, i * 7 + 3)).collect();
+            let (root, _) = build_root(&p, &leaves);
+            let levels = build_levels(&p, &leaves);
+            for (i, (id, bal)) in leaves.iter().enumerate() {
+                let path = inclusion_path(&levels, i).unwrap();
+                assert_eq!(root_from_path(&p, *id, *bal, &path).unwrap(), root, "n={n} leaf {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn root_from_path_wrong_balance_fails() {
+        let p = Poseidon2::new();
+        let leaves = [(0u64, 5u64), (1, 7), (2, 11), (3, 13)];
+        let (root, _) = build_root(&p, &leaves);
+        let levels = build_levels(&p, &leaves);
+        let path = inclusion_path(&levels, 1).unwrap();
+        assert_ne!(root_from_path(&p, 1, 8, &path).unwrap(), root);
+    }
+
+    #[test]
+    fn root_from_path_wrong_id_fails() {
+        let p = Poseidon2::new();
+        let leaves = [(0u64, 5u64), (1, 7), (2, 11), (3, 13)];
+        let (root, _) = build_root(&p, &leaves);
+        let levels = build_levels(&p, &leaves);
+        let path = inclusion_path(&levels, 1).unwrap();
+        assert_ne!(root_from_path(&p, 99, 7, &path).unwrap(), root);
+    }
+
+    #[test]
+    fn root_from_path_tampered_sibling_fails() {
+        let p = Poseidon2::new();
+        let leaves = [(0u64, 5u64), (1, 7), (2, 11), (3, 13)];
+        let (root, _) = build_root(&p, &leaves);
+        let levels = build_levels(&p, &leaves);
+        let mut path = inclusion_path(&levels, 0).unwrap();
+        path[0].sibling_hash[0] ^= 0xff;
+        assert_ne!(root_from_path(&p, 0, 5, &path).unwrap(), root);
+    }
+
+    #[test]
+    fn root_from_path_flipped_side_fails() {
+        let p = Poseidon2::new();
+        let leaves = [(0u64, 5u64), (1, 7), (2, 11), (3, 13)];
+        let (root, _) = build_root(&p, &leaves);
+        let levels = build_levels(&p, &leaves);
+        let mut path = inclusion_path(&levels, 0).unwrap();
+        path[0].current_is_left = !path[0].current_is_left;
+        assert_ne!(root_from_path(&p, 0, 5, &path).unwrap(), root);
+    }
+
+    #[test]
+    fn root_from_path_sum_overflow_is_none() {
+        let p = Poseidon2::new();
+        let path = [PathStep {
+            sibling_hash: fr_to_be_bytes(&Fr::from(1u64)),
+            sibling_sum: 1,
+            current_is_left: true,
+        }];
+        // leaf sum u64::MAX + sibling 1 overflows.
+        assert!(root_from_path(&p, 0, u64::MAX, &path).is_none());
+    }
+
+    // --------------------------- InclusionVerifier -----------------------------
+
+    #[test]
+    fn inclusion_verifier_root_before_steps_is_leaf_hash() {
+        let p = Poseidon2::new();
+        let v = InclusionVerifier::new(3, 9);
+        assert_eq!(v.root(), fr_to_be_bytes(&p.hash2(Fr::from(3u64), Fr::from(9u64))));
+    }
+
+    #[test]
+    fn inclusion_verifier_agrees_with_root_from_path() {
+        let p = Poseidon2::new();
+        let leaves: Vec<(u64, u64)> = (0..8u64).map(|i| (i, i + 1)).collect();
+        let (root, _) = build_root(&p, &leaves);
+        let levels = build_levels(&p, &leaves);
+        for (i, (id, bal)) in leaves.iter().enumerate() {
+            let path = inclusion_path(&levels, i).unwrap();
+            let mut v = InclusionVerifier::new(*id, *bal);
+            for s in &path {
+                v.step(&s.sibling_hash, s.sibling_sum, s.current_is_left);
+            }
+            assert!(v.matches(&root), "leaf {i}");
+            assert_eq!(v.root(), root_from_path(&p, *id, *bal, &path).unwrap());
+        }
+    }
+
+    #[test]
+    fn inclusion_verifier_wrong_balance_does_not_match() {
+        let p = Poseidon2::new();
+        let leaves = [(0u64, 5u64), (1, 7), (2, 11), (3, 13)];
+        let (root, _) = build_root(&p, &leaves);
+        let levels = build_levels(&p, &leaves);
+        let path = inclusion_path(&levels, 0).unwrap();
+        let mut v = InclusionVerifier::new(0, 6); // wrong balance
+        for s in &path {
+            v.step(&s.sibling_hash, s.sibling_sum, s.current_is_left);
+        }
+        assert!(!v.matches(&root));
+    }
+
+    #[test]
+    fn inclusion_verifier_overflow_latches_false() {
+        let v_root;
+        {
+            let p = Poseidon2::new();
+            v_root = build_root(&p, &[(0, 1)]).0;
+        }
+        let mut v = InclusionVerifier::new(0, u64::MAX);
+        v.step(&fr_to_be_bytes(&Fr::from(1u64)), 1, true); // overflow
+        assert!(!v.matches(&v_root));
+        // Further steps cannot clear the latch.
+        v.step(&[0u8; 32], 0, true);
+        assert!(!v.matches(&[0u8; 32]));
+    }
+
+    #[test]
+    fn inclusion_verifier_wrong_root_does_not_match() {
+        let p = Poseidon2::new();
+        let leaves = [(0u64, 5u64), (1, 7)];
+        let levels = build_levels(&p, &leaves);
+        let path = inclusion_path(&levels, 0).unwrap();
+        let mut v = InclusionVerifier::new(0, 5);
+        for s in &path {
+            v.step(&s.sibling_hash, s.sibling_sum, s.current_is_left);
+        }
+        assert!(!v.matches(&[0xab; 32]));
+    }
+
+    // ----------------------------- PublicOutputs -------------------------------
+
+    #[test]
+    fn public_outputs_roundtrip() {
+        let o = PublicOutputs {
+            root: [0xab; 32],
+            solvent: true,
+            timestamp: 1_700_000_000,
+            reserve_sequence: 123_456,
+        };
+        assert_eq!(PublicOutputs::from_bytes(&o.to_bytes()).unwrap(), o);
+    }
+
+    #[test]
+    fn public_outputs_layout_is_canonical() {
+        let o = PublicOutputs {
+            root: [0x11; 32],
+            solvent: true,
+            timestamp: 0x0102_0304_0506_0708,
+            reserve_sequence: 0x0a0b_0c0d,
+        };
+        let b = o.to_bytes();
+        assert_eq!(&b[0..32], &[0x11; 32]); // root
+        assert_eq!(b[32], 1); // solvent byte
+        assert_eq!(&b[33..41], &0x0102_0304_0506_0708u64.to_be_bytes()); // ts BE
+        assert_eq!(&b[41..45], &0x0a0b_0c0du32.to_be_bytes()); // seq BE
+    }
+
+    #[test]
+    fn public_outputs_solvent_byte() {
+        assert_eq!(
+            PublicOutputs { root: [0; 32], solvent: false, timestamp: 0, reserve_sequence: 0 }
+                .to_bytes()[32],
+            0
+        );
+        assert_eq!(
+            PublicOutputs { root: [0; 32], solvent: true, timestamp: 0, reserve_sequence: 0 }
+                .to_bytes()[32],
+            1
+        );
+    }
+
+    #[test]
+    fn public_outputs_from_bytes_any_nonzero_byte_is_solvent() {
+        let mut b = [0u8; 45];
+        b[32] = 0xff;
+        assert!(PublicOutputs::from_bytes(&b).unwrap().solvent);
+        b[32] = 0;
+        assert!(!PublicOutputs::from_bytes(&b).unwrap().solvent);
+    }
+
+    #[test]
+    fn public_outputs_from_bytes_wrong_length_is_none() {
+        assert!(PublicOutputs::from_bytes(&[0u8; 44]).is_none());
+        assert!(PublicOutputs::from_bytes(&[0u8; 46]).is_none());
+        assert!(PublicOutputs::from_bytes(&[]).is_none());
+    }
+
+    #[test]
+    fn public_outputs_extreme_values_roundtrip() {
+        let o = PublicOutputs {
+            root: [0xff; 32],
+            solvent: true,
+            timestamp: u64::MAX,
+            reserve_sequence: u32::MAX,
+        };
+        assert_eq!(PublicOutputs::from_bytes(&o.to_bytes()).unwrap(), o);
+    }
+
+    // -------------------------------- serde IO ---------------------------------
+
+    #[test]
+    fn guest_input_serde_roundtrip() {
+        let input = GuestInput {
+            ledger: std::vec![
+                LedgerEntry { id: 0, balance: 100 },
+                LedgerEntry { id: 1, balance: 0 },
+                LedgerEntry { id: 2, balance: -5 },
+            ],
+            reserve_total: 999,
+            reserve_sequence: 42,
+            timestamp: 1_700_000_000,
+        };
+        let json = serde_json::to_string(&input).unwrap();
+        let back: GuestInput = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.reserve_total, 999);
+        assert_eq!(back.reserve_sequence, 42);
+        assert_eq!(back.timestamp, 1_700_000_000);
+        assert_eq!(back.ledger.len(), 3);
+        assert_eq!(back.ledger[2].balance, -5);
+    }
+
+    #[test]
+    fn node_and_pathstep_serde_roundtrip() {
+        let n = Node { hash: [0x22; 32], sum: 7 };
+        let back: Node = serde_json::from_str(&serde_json::to_string(&n).unwrap()).unwrap();
+        assert_eq!(back, n);
+
+        let s = PathStep { sibling_hash: [0x33; 32], sibling_sum: 9, current_is_left: true };
+        let back: PathStep = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
+    }
+
+    #[test]
+    fn public_outputs_serde_roundtrip() {
+        let o = PublicOutputs { root: [1; 32], solvent: false, timestamp: 5, reserve_sequence: 9 };
+        let back: PublicOutputs =
+            serde_json::from_str(&serde_json::to_string(&o).unwrap()).unwrap();
+        assert_eq!(back, o);
+    }
+
+    // ------------------------- end-to-end consistency --------------------------
+
+    #[test]
+    fn test_vector_equals_hash2_one_two() {
+        let p = Poseidon2::new();
+        assert_eq!(test_vector(), fr_to_be_bytes(&p.hash2(Fr::from(1u64), Fr::from(2u64))));
+    }
+
+    #[test]
+    fn zero_leaf_hash_is_stable() {
+        let p = Poseidon2::new();
+        assert_eq!(
+            fr_to_be_bytes(&p.hash2(Fr::from(0u64), Fr::from(0u64))),
+            fr_to_be_bytes(&p.hash2(Fr::from(0u64), Fr::from(0u64)))
+        );
     }
 }

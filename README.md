@@ -69,6 +69,17 @@ are real.
   `scripts/phase5/run_phase5.sh`. The end-to-end on-chain run and the measured
   10k-account timing are deferred to the final test pass (consistent with the
   deferred heavy-proof runs).
+- **Phase 6 (hardening & final pass) — hardening reproducible; heavy run gated.**
+  The M5 security properties are re-checkable on any machine with no proving via
+  `scripts/phase6/run_phase6.sh`: a negative-balance leaf **blocks** proof
+  generation (the guest's non-negative constraint, checked in the executor), an
+  excluded / wrong-balance leaf returns **false** from `check_inclusion` while a
+  committed leaf returns **true**, and the guest and contract share one Poseidon2.
+  The final end-to-end run — a real STARK + Groth16 proof over the live reserves,
+  submitted on-chain — is the deferred heavy step; it is CPU-heavy (~hours on an
+  M3, no local GPU) and is **gated behind `RUN_E2E=1`** in that script. To run the
+  proof off the local machine, point risc0's prover at a remote backend
+  (`RISC0_PROVER=bonsai` + `BONSAI_API_*`) — no code change.
 
 See `docs/phases.md` for the full phase plan, exit criteria, and measured Phase 1
 results.

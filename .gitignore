@@ -22,6 +22,11 @@ node_modules/
 *.log
 /ledger/data/
 /web/db/seed.sql
+# On-chain proof artifacts written by `solvent submit` (run-specific, regenerated)
+/scripts/phase3/*.hex
 
 # OS
 .DS_Store
+
+# Soroban test snapshots (regenerated on every `cargo test`; not source)
+**/test_snapshots/

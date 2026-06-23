@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
-import { fetchLatestAttestation } from '@/lib/stellar';
-import { attestationHistory, mirrorAttestation } from '@/lib/db';
+import { fetchContractInfo, fetchLatestAttestation, type ContractInfo } from '@/lib/stellar';
+import { attestationHistory, ledgerStats, mirrorAttestation, type LedgerStats } from '@/lib/db';
 import { errorMessage } from '@/lib/errors';
 
 // Reads the chain on every request; never cached.
@@ -15,10 +15,17 @@ export async function GET() {
     prover: string;
     reserve_sequence: number;
   } | null = null;
+  let info: ContractInfo | null = null;
 
   // The contract is the source of truth. A failure here is a real error state.
+  // `info` (pinned verifier + image id, version, attestation count) is read
+  // alongside the latest attestation so the UI reflects the full contract surface.
   try {
-    const latest = await fetchLatestAttestation();
+    const [latest, contractInfo] = await Promise.all([
+      fetchLatestAttestation(),
+      fetchContractInfo(),
+    ]);
+    info = contractInfo;
     if (latest) {
       latestJson = {
         result: latest.result,
@@ -42,6 +49,7 @@ export async function GET() {
     reserve_sequence: string;
   }> = [];
   let dbAvailable = true;
+  let stats: LedgerStats | null = null;
   try {
     if (latestJson) {
       await mirrorAttestation({
@@ -53,9 +61,12 @@ export async function GET() {
       });
     }
     history = await attestationHistory();
+    // The committed tree's real shape (set size, depth) — derived from the
+    // generated ledger and the Merkle nodes. No balances or totals are read.
+    stats = await ledgerStats();
   } catch {
     dbAvailable = false;
   }
 
-  return NextResponse.json({ latest: latestJson, history, dbAvailable });
+  return NextResponse.json({ latest: latestJson, info, history, dbAvailable, stats });
 }

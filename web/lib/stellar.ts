@@ -23,6 +23,22 @@ export type InclusionStep = {
   current_is_left: boolean;
 };
 
+/**
+ * The contract's own configuration and counters — every value a real read from
+ * the deployed contract (`config()` / `version()` / `count()`). This is what makes
+ * the attestation trustworthy: the verifier and the guest image id are PINNED at
+ * construction, so only a real proof from this exact program can be stored.
+ */
+export type ContractInfo = {
+  contractId: string;
+  admin: string;
+  verifier: string;
+  imageId: string; // 64-char hex (the pinned guest image id)
+  paused: boolean;
+  version: number;
+  count: number; // attestations written so far
+};
+
 let clientPromise: Promise<contract.Client> | null = null;
 
 function getClient(): Promise<contract.Client> {
@@ -50,6 +66,31 @@ export async function fetchLatestAttestation(): Promise<Attestation | null> {
   const tx = await client.latest();
   const value = tx.result;
   return value ?? null;
+}
+
+/**
+ * Read the contract's configuration and counters: the pinned verifier + guest
+ * image id, the admin, the pause flag, the interface version, and the number of
+ * attestations written. All real on-chain reads (simulated, never submitted).
+ */
+export async function fetchContractInfo(): Promise<ContractInfo> {
+  const client = (await getClient()) as unknown as {
+    config: () => Promise<{
+      result: { admin: string; verifier: string; image_id: Buffer; paused: boolean };
+    }>;
+    version: () => Promise<{ result: number }>;
+    count: () => Promise<{ result: number }>;
+  };
+  const [cfg, ver, cnt] = await Promise.all([client.config(), client.version(), client.count()]);
+  return {
+    contractId: contractId(),
+    admin: cfg.result.admin,
+    verifier: cfg.result.verifier,
+    imageId: cfg.result.image_id.toString('hex'),
+    paused: cfg.result.paused,
+    version: ver.result,
+    count: cnt.result,
+  };
 }
 
 /**

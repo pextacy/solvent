@@ -55,6 +55,31 @@ export async function maxLevel(): Promise<number | null> {
   return rows[0]?.max ?? null;
 }
 
+export type LedgerStats = { customers: number; leafSlots: number; treeDepth: number };
+
+/**
+ * The real shape of the committed Merkle-sum tree: how many generated customers
+ * are in the set, the padded leaf-slot count, and the tree depth. Derived purely
+ * from the stored generated ledger and the real Merkle nodes — no balances and no
+ * totals are read or returned. `null` when the tree has not been loaded.
+ */
+export async function ledgerStats(): Promise<LedgerStats | null> {
+  const db = sql();
+  const rows = (await db`
+    SELECT
+      (SELECT count(*) FROM ledger_entries)               AS customers,
+      (SELECT count(*) FROM merkle_nodes WHERE level = 0) AS leaf_slots,
+      (SELECT max(level) FROM merkle_nodes)               AS tree_depth
+  `) as Array<{ customers: string | number; leaf_slots: string | number; tree_depth: number | null }>;
+  const r = rows[0];
+  if (!r || r.tree_depth === null) return null;
+  return {
+    customers: Number(r.customers),
+    leafSlots: Number(r.leaf_slots),
+    treeDepth: Number(r.tree_depth),
+  };
+}
+
 /** Attestation history mirror, newest first. */
 export async function attestationHistory(limit = 25): Promise<DbAttestation[]> {
   const db = sql();
