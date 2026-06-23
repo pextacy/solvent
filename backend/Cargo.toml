@@ -1,0 +1,56 @@
+[package]
+name = "solvent-backend"
+version = "0.1.0"
+edition = "2021"
+description = "Solvent production backend: multi-tenant solvency-attestation service (axum) over the Soroban contract, RISC Zero prover, and Neon Postgres."
+
+[[bin]]
+name = "solvent-backend"
+path = "src/main.rs"
+
+[dependencies]
+# Shared Poseidon2 + Merkle-sum tree — the SAME crate the guest and contract use,
+# so inclusion paths and roots are byte-for-byte the on-chain hash (hard rule).
+solvent-crypto = { path = "../crypto" }
+
+# Async runtime + HTTP server.
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.7", features = ["macros"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["trace", "cors", "limit"] }
+
+# Database (Neon serverless Postgres). Runtime-checked queries (no compile-time
+# DATABASE_URL needed), TLS for Neon.
+sqlx = { version = "0.8", default-features = false, features = [
+    "runtime-tokio",
+    "tls-rustls",
+    "postgres",
+    "uuid",
+    "chrono",
+    "json",
+    "migrate",
+    "macros",
+] }
+
+# Serialization + validation.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Identifiers, time, cron, hex.
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+cron = "0.12"
+hex = "0.4"
+
+# Crypto for API-key hashing + random key material.
+sha2 = "0.10"
+rand = "0.8"
+
+# Outbound HTTP (Horizon / Soroban RPC reads).
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+
+# Errors + logging.
+anyhow = "1"
+thiserror = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
