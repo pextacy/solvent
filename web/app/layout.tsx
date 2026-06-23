@@ -1,4 +1,4 @@
-import type { Metadata } from 'next';
+import type { Metadata, Viewport } from 'next';
 import { Sora, Geist_Mono } from 'next/font/google';
 import './globals.css';
 
@@ -17,16 +17,29 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: 'Solvent — Proof of Solvency',
+  title: {
+    default: 'Solvent — Proof of Solvency',
+    template: '%s · Solvent',
+  },
   description:
     'Zero-knowledge proof of solvency on Stellar. View the latest attestation and verify your own balance is in the proven set.',
+  applicationName: 'Solvent',
+  robots: { index: true, follow: true },
 };
+
+export const viewport: Viewport = {
+  themeColor: '#111317',
+  width: 'device-width',
+  initialScale: 1,
+};
+
+const REPO_URL = 'https://github.com/pextacy/solvent';
 
 const NAV = [
   { href: '#overview', label: 'Dashboard' },
   { href: '#inclusion', label: 'Verify Inclusion' },
   { href: '#history', label: 'History' },
-  { href: '#overview', label: 'Documentation' },
+  { href: REPO_URL, label: 'Documentation', external: true },
 ];
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
@@ -41,7 +54,11 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
             </a>
             <div className="topnav-links">
               {NAV.map((item, i) => (
-                <a key={`${item.label}-${i}`} href={item.href}>
+                <a
+                  key={`${item.label}-${i}`}
+                  href={item.href}
+                  {...(item.external ? { target: '_blank', rel: 'noreferrer' } : {})}
+                >
                   {item.label}
                 </a>
               ))}
@@ -65,7 +82,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
             <a href="https://stellar.expert/explorer/testnet" target="_blank" rel="noreferrer">
               Stellar Explorer
             </a>
-            <a href="https://github.com" target="_blank" rel="noreferrer">
+            <a href={REPO_URL} target="_blank" rel="noreferrer">
               GitHub
             </a>
           </div>

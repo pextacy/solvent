@@ -2,17 +2,14 @@
   "name": "solvent-web",
   "version": "0.0.0",
   "private": true,
-  "description": "Solvent web app: attestation view + customer inclusion check (Next.js App Router).",
+  "description": "Solvent web app: attestation view + customer inclusion check (Next.js App Router). A thin frontend over the Solvent backend API.",
   "scripts": {
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "next lint",
-    "db:schema": "echo 'apply web/db/schema.sql to your Neon database, then load web/db/seed.sql'"
+    "lint": "next lint"
   },
   "dependencies": {
-    "@neondatabase/serverless": "^0.10.4",
-    "@stellar/stellar-sdk": "^13.1.0",
     "next": "^15.1.6",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"

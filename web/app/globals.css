@@ -479,7 +479,7 @@ input.text:focus {
   box-shadow: 0 0 0 1px var(--primary);
 }
 
-button.primary {
+.primary {
   background: var(--primary);
   color: #ffffff;
   border: none;
@@ -490,18 +490,20 @@ button.primary {
   font-weight: 600;
   letter-spacing: 0.03em;
   cursor: pointer;
+  text-align: center;
   transition: background 0.15s, transform 0.05s;
 }
 
-button.primary:hover:not(:disabled) {
+.primary:hover:not(:disabled) {
   background: var(--primary-hover);
+  color: #ffffff;
 }
 
-button.primary:active:not(:disabled) {
+.primary:active:not(:disabled) {
   transform: scale(0.99);
 }
 
-button.primary:disabled {
+.primary:disabled {
   opacity: 0.55;
   cursor: default;
 }

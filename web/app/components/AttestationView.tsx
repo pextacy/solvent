@@ -28,10 +28,10 @@ type ContractInfo = {
   count: number;
 };
 
-type LedgerStats = {
-  customers: number;
-  leafSlots: number;
-  treeDepth: number;
+type Reserves = {
+  sequence: number;
+  totalStroops: string;
+  takenAt: string | null;
 };
 
 type Payload = {
@@ -39,7 +39,7 @@ type Payload = {
   info: ContractInfo | null;
   history: HistoryRow[];
   dbAvailable: boolean;
-  stats: LedgerStats | null;
+  reserves: Reserves | null;
 };
 
 type View =
@@ -55,6 +55,26 @@ function formatTimestamp(seconds: string): string {
 
 function shortRoot(hex: string): string {
   return hex.length > 20 ? `${hex.slice(0, 10)}…${hex.slice(-8)}` : hex;
+}
+
+// 1 XLM = 10,000,000 stroops. Formats the raw stroop total to XLM without
+// floating-point error, trimming trailing zeros in the fractional part.
+function formatXlm(stroops: string): string {
+  let n: bigint;
+  try {
+    n = BigInt(stroops);
+  } catch {
+    return `${stroops} stroops`;
+  }
+  const whole = n / 10_000_000n;
+  const frac = (n % 10_000_000n).toString().padStart(7, '0').replace(/0+$/, '');
+  return frac ? `${whole.toLocaleString('en-US')}.${frac}` : whole.toLocaleString('en-US');
+}
+
+function formatInstant(value: string): string {
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return value;
+  return d.toISOString().replace('T', ' ').replace('.000Z', ' UTC').replace('Z', ' UTC');
 }
 
 function CopyButton({ value }: { value: string }) {
@@ -116,7 +136,7 @@ export default function AttestationView() {
           contract — the source of truth — not from a cache.
         </p>
 
-        {view.kind === 'loading' && <div className="state">Reading the contract…</div>}
+        {view.kind === 'loading' && <div className="state">Reading the latest attestation…</div>}
 
         {view.kind === 'error' && (
           <div className="error">Could not read the contract: {view.message}</div>
@@ -251,30 +271,34 @@ export default function AttestationView() {
         </section>
       )}
 
-      {view.kind === 'loaded' && view.data.stats && (
+      {view.kind === 'loaded' && view.data.reserves && (
         <section className="card">
           <div className="card-head">
-            <h2>Committed set</h2>
-            <span className="label">Generated ledger</span>
+            <h2>Live reserves</h2>
+            <span className="label">Bound at a fixed sequence</span>
           </div>
           <p className="muted lede">
-            The real shape of the Poseidon2 Merkle-sum tree behind the attested root. These are
-            counts derived from the committed structure — no balance, total liability, or total
-            reserve is read or shown.
+            The reserve side of the proof, read live from real Stellar testnet accounts at a fixed
+            ledger sequence — never an asserted number. The proof shows that these reserves cover the
+            total liability; the liability itself stays private.
           </p>
           <div className="stat-grid">
             <div className="stat">
-              <div className="stat-value">{view.data.stats.customers.toLocaleString('en-US')}</div>
-              <div className="stat-label">Customers committed</div>
+              <div className="stat-value">{formatXlm(view.data.reserves.totalStroops)}</div>
+              <div className="stat-label">Total reserves (XLM)</div>
             </div>
             <div className="stat">
-              <div className="stat-value">{view.data.stats.treeDepth}</div>
-              <div className="stat-label">Tree depth (levels)</div>
+              <div className="stat-value">#{view.data.reserves.sequence.toLocaleString('en-US')}</div>
+              <div className="stat-label">Ledger sequence</div>
             </div>
-            <div className="stat">
-              <div className="stat-value">{view.data.stats.leafSlots.toLocaleString('en-US')}</div>
-              <div className="stat-label">Leaf slots (padded to 2^depth)</div>
-            </div>
+            {view.data.reserves.takenAt && (
+              <div className="stat">
+                <div className="stat-value" style={{ fontSize: 16 }}>
+                  {formatInstant(view.data.reserves.takenAt)}
+                </div>
+                <div className="stat-label">Snapshot taken</div>
+              </div>
+            )}
           </div>
         </section>
       )}

@@ -5,6 +5,7 @@
 use axum::extract::{Path, Query, State};
 use axum::Json;
 use serde::Deserialize;
+use serde_json::{json, Value};
 
 use crate::api::custodian_or_404;
 use crate::db;
@@ -84,6 +85,37 @@ pub async fn history(
     let limit = q.limit.unwrap_or(25).clamp(1, 100);
     let rows = db::attestations::history(state.db(), custodian.id, limit, q.before).await?;
     Ok(Json(rows))
+}
+
+/// `GET /v1/custodians/:slug/contract`
+///
+/// The contract's pinned configuration and counters (verifier + guest image id
+/// pinned at construction, admin, pause flag, interface version, attestations
+/// written). A live read of the contract — the source of truth.
+pub async fn contract_info(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+) -> AppResult<Json<Value>> {
+    let custodian = custodian_or_404(&state, &slug).await?;
+    let source = custodian
+        .stellar_source
+        .clone()
+        .or_else(|| custodian.prover_account.clone())
+        .ok_or_else(|| AppError::Conflict("custodian has no stellar source configured".into()))?;
+    let info = state
+        .stellar()
+        .contract_info(&source, &custodian.contract_id)
+        .await
+        .map_err(|e| AppError::Upstream(e.to_string()))?;
+    Ok(Json(json!({
+        "contractId": custodian.contract_id,
+        "admin": info.admin,
+        "verifier": info.verifier,
+        "imageId": info.image_id,
+        "paused": info.paused,
+        "version": info.version,
+        "count": info.count,
+    })))
 }
 
 /// `GET /v1/custodians/:slug/attestations/:onchain_id`

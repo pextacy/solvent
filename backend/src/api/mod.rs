@@ -39,6 +39,7 @@ pub fn router(state: AppState) -> Router {
             "/v1/custodians/:slug/attestations/:onchain_id",
             get(attestations::by_id),
         )
+        .route("/v1/custodians/:slug/contract", get(attestations::contract_info))
         .route("/v1/custodians/:slug/inclusion", post(inclusion::check))
         .route("/v1/custodians/:slug/reserves/latest", get(reserves::latest))
         .route("/v1/custodians/:slug/reserves/history", get(reserves::history))

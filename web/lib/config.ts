@@ -1,29 +1,21 @@
-// Server-side configuration. Values come from the environment (see .env.example).
-// Read these lazily inside handlers so a missing var surfaces as a real error
-// state in the UI rather than crashing the process at import time.
+// Server-side configuration. The web app is a thin frontend over the Solvent
+// backend API; it holds no database or contract credentials of its own. The
+// backend is the single integration point — it owns Neon, the contract reads,
+// and the prover. Read these lazily inside handlers so a missing var surfaces as
+// a real error state in the UI rather than crashing the process at import time.
 
-export function rpcUrl(): string {
-  return process.env.STELLAR_RPC_URL ?? 'https://soroban-testnet.stellar.org';
+export function backendUrl(): string {
+  const url = process.env.SOLVENT_BACKEND_URL ?? 'http://localhost:8080';
+  return url.replace(/\/+$/, '');
 }
 
-export function networkPassphrase(): string {
-  return process.env.STELLAR_NETWORK_PASSPHRASE ?? 'Test SDF Network ; September 2015';
+export function custodianSlug(): string {
+  const slug = process.env.SOLVENT_CUSTODIAN_SLUG;
+  if (!slug) throw new Error('SOLVENT_CUSTODIAN_SLUG is not set');
+  return slug;
 }
 
-export function contractId(): string {
-  const id = process.env.SOLVENT_CONTRACT_ID;
-  if (!id) throw new Error('SOLVENT_CONTRACT_ID is not set');
-  return id;
-}
-
-export function readAccount(): string {
-  const acct = process.env.SOLVENT_READ_ACCOUNT;
-  if (!acct) throw new Error('SOLVENT_READ_ACCOUNT is not set');
-  return acct;
-}
-
-export function databaseUrl(): string {
-  const url = process.env.DATABASE_URL;
-  if (!url) throw new Error('DATABASE_URL is not set');
-  return url;
+/** Base URL for this custodian's public API on the backend. */
+export function custodianBase(): string {
+  return `${backendUrl()}/v1/custodians/${encodeURIComponent(custodianSlug())}`;
 }

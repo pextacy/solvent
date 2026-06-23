@@ -1,9 +1,10 @@
 import { NextResponse } from 'next/server';
-import { checkInclusion, fetchLatestAttestation } from '@/lib/stellar';
-import { findLedgerEntry } from '@/lib/db';
-import { assemblePath } from '@/lib/inclusion';
+import { custodianBase } from '@/lib/config';
 import { errorMessage } from '@/lib/errors';
 
+// Thin proxy to the backend's inclusion check. The backend assembles the Merkle
+// path from the committed ledger and asks the contract for the authoritative
+// on-chain verdict (`onchain: true`) — the chain decides, not this server.
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
@@ -26,41 +27,38 @@ export async function POST(req: Request) {
       { status: 400 },
     );
   }
-  const balance = BigInt(balanceStr);
 
   try {
-    // No attestation yet — a real empty state, not an "excluded" result.
-    const latest = await fetchLatestAttestation();
-    if (!latest) {
-      return NextResponse.json({
-        status: 'no_attestation',
-        included: false,
-      });
+    const res = await fetch(`${custodianBase()}/inclusion`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      cache: 'no-store',
+      body: JSON.stringify({ customer_id: customerId, balance: balanceStr, onchain: true }),
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return NextResponse.json(
+        { error: (json as { error?: string }).error ?? `request failed (${res.status})` },
+        { status: 502 },
+      );
     }
 
-    // Identifier not in the generated, committed ledger — there is no leaf to
-    // prove. A real negative result, determined before touching the chain.
-    const entry = await findLedgerEntry(customerId);
-    if (!entry) {
-      return NextResponse.json({ status: 'not_in_ledger', included: false });
+    // No attestation / not in the committed ledger are real negative states.
+    if (json.status !== 'checked') {
+      return NextResponse.json({ status: json.status, included: false });
     }
 
-    const leafIndex = Number(entry.leaf_index);
-    const path = await assemblePath(leafIndex);
-    // The contract recomputes the path against the attested root and returns the
-    // verdict. We pass the balance the customer entered, so a wrong balance
-    // yields a real on-chain `false`.
-    const included = await checkInclusion(BigInt(leafIndex), balance, path);
+    // The on-chain re-verification is authoritative when it ran.
+    const included =
+      typeof json.onchain_included === 'boolean' ? json.onchain_included : Boolean(json.included);
 
     return NextResponse.json({
       status: 'checked',
       included,
-      leafIndex,
-      checkedBalance: balanceStr,
-      // The customer's own stored balance from the GENERATED ledger, shown only
-      // to explain a mismatch. Other customers' balances are never returned.
-      ledgerBalance: String(entry.balance),
-      root: latest.root.toString('hex'),
+      leafIndex: Number(json.leaf_index),
+      checkedBalance: String(json.checked_balance),
+      ledgerBalance: String(json.ledger_balance),
+      root: String(json.root),
     });
   } catch (e) {
     return NextResponse.json({ error: errorMessage(e) }, { status: 502 });

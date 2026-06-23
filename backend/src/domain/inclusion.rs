@@ -83,9 +83,12 @@ pub fn path_to_scval_json(path: &[PathStep]) -> serde_json::Value {
     serde_json::Value::Array(
         path.iter()
             .map(|s| {
+                // The `stellar` CLI expects sibling_sum as a JSON number (u64),
+                // not a string, and sibling_hash as a 64-char hex string. See
+                // `check_inclusion --help`: { current_is_left, sibling_hash, sibling_sum }.
                 serde_json::json!({
                     "sibling_hash": hex::encode(s.sibling_hash),
-                    "sibling_sum": s.sibling_sum.to_string(),
+                    "sibling_sum": s.sibling_sum,
                     "current_is_left": s.current_is_left,
                 })
             })

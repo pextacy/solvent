@@ -20,6 +20,20 @@ pub struct OnchainAttestation {
     pub reserve_sequence: i64,
 }
 
+/// The contract's pinned configuration and counters — what makes an attestation
+/// trustworthy: the verifier and guest image id are PINNED at construction, so
+/// only a real proof from this exact program, checked by this exact verifier, can
+/// be stored. All real on-chain reads.
+#[derive(Debug, Clone)]
+pub struct OnchainContractInfo {
+    pub admin: String,
+    pub verifier: String,
+    pub image_id: String, // 64-char hex (pinned guest image id)
+    pub paused: bool,
+    pub version: i64,
+    pub count: i64,
+}
+
 /// Run `stellar contract invoke ... -- <args>` read-only and return stdout.
 async fn invoke_read(
     cfg: &StellarConfig,
@@ -117,6 +131,41 @@ pub async fn check_inclusion(
         "false" => Ok(false),
         other => bail!("check_inclusion returned unexpected output: {other}"),
     }
+}
+
+/// `config()` + `version()` + `count()` — the contract's pinned config and
+/// counters, all read-only. The verifier and image id are pinned at construction.
+pub async fn contract_info(
+    cfg: &StellarConfig,
+    source: &str,
+    contract_id: &str,
+) -> Result<OnchainContractInfo> {
+    let cfg_out = invoke_read(cfg, source, contract_id, &["config"]).await?;
+    let v: serde_json::Value = serde_json::from_str(cfg_out.trim())
+        .with_context(|| format!("parsing config() JSON: {cfg_out}"))?;
+    let admin = v["admin"].as_str().ok_or_else(|| anyhow!("config missing `admin`"))?.to_string();
+    let verifier = v["verifier"]
+        .as_str()
+        .ok_or_else(|| anyhow!("config missing `verifier`"))?
+        .to_string();
+    let image_id = v["image_id"]
+        .as_str()
+        .ok_or_else(|| anyhow!("config missing `image_id`"))?
+        .to_string();
+    let paused = v["paused"].as_bool().ok_or_else(|| anyhow!("config missing `paused`"))?;
+
+    let version = parse_int(&invoke_read(cfg, source, contract_id, &["version"]).await?)
+        .ok_or_else(|| anyhow!("version() returned unparseable output"))?;
+    let count = attestation_count(cfg, source, contract_id).await?;
+
+    Ok(OnchainContractInfo {
+        admin,
+        verifier,
+        image_id,
+        paused,
+        version,
+        count,
+    })
 }
 
 /// Parse a possibly-quoted integer the CLI may print as `7` or `"7"`.

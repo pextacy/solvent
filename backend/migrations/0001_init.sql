@@ -114,8 +114,11 @@ CREATE TABLE IF NOT EXISTS attestations (
     reserve_sequence BIGINT NOT NULL,
     ledger_id        UUID REFERENCES ledgers(id) ON DELETE SET NULL,  -- matched by root, if known
     mirrored_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
-    UNIQUE (custodian_id, onchain_id),
-    UNIQUE (custodian_id, root, timestamp)
+    -- (custodian_id, onchain_id) is the natural key: the contract assigns each
+    -- attestation a distinct id. Two attestations can legitimately share a root
+    -- AND a timestamp (re-attesting the same ledger at the same committed time),
+    -- so do NOT add a unique on (root, timestamp) — it would reject valid mirrors.
+    UNIQUE (custodian_id, onchain_id)
 );
 CREATE INDEX IF NOT EXISTS attestations_custodian_idx
     ON attestations (custodian_id, onchain_id DESC);

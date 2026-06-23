@@ -30,3 +30,6 @@ node_modules/
 
 # Soroban test snapshots (regenerated on every `cargo test`; not source)
 **/test_snapshots/
+
+# Next.js build output (web app builds under web/.next; never under backend/)
+.next/

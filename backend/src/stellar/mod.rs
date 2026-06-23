@@ -11,7 +11,7 @@ use anyhow::Result;
 use reqwest::Client;
 
 pub use horizon::ReserveRead;
-pub use soroban::OnchainAttestation;
+pub use soroban::{OnchainAttestation, OnchainContractInfo};
 
 use crate::config::StellarConfig;
 
@@ -59,6 +59,15 @@ impl StellarClient {
         id: i64,
     ) -> Result<Option<OnchainAttestation>> {
         soroban::attestation_by_id(&self.cfg, source, contract_id, id).await
+    }
+
+    /// The contract's pinned config + counters (`config`/`version`/`count`).
+    pub async fn contract_info(
+        &self,
+        source: &str,
+        contract_id: &str,
+    ) -> Result<OnchainContractInfo> {
+        soroban::contract_info(&self.cfg, source, contract_id).await
     }
 
     /// Authoritative on-chain `check_inclusion`.
