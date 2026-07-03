@@ -7,7 +7,7 @@
 //! Usage:
 //!   solvent exec     --ledger <csv> [--margin N] [--seq N] [--ts N]
 //!   solvent prove    --ledger <csv> [--margin N] [--seq N] [--ts N] [--groth16]
-//!   solvent submit   --ledger <csv> [--margin N] [--seq N] [--ts N] [--out DIR]
+//!   solvent submit   --ledger <csv> --reserves <file> [--ts N] [--out DIR]
 //!   solvent reserves --reserves <file>
 //!   solvent export   --ledger <csv> [--out web/db/seed.sql]
 //!   solvent image-id
@@ -66,14 +66,26 @@ fn read_ledger(path: &str) -> Result<Vec<LedgerEntry>> {
     let mut out = Vec::new();
     for line in text.lines() {
         let line = line.trim();
-        if line.is_empty() || line.starts_with("customer_id") {
+        // Skip blanks and the single header row. Match the header EXACTLY, not by
+        // prefix: a real customer_id such as `customer_id_007` would otherwise be
+        // mistaken for a header and silently dropped, shifting every later leaf
+        // index and understating the proven liability (host root != committed root).
+        if line.is_empty() || line == "customer_id,balance" {
             continue;
         }
+        // The balance is always the final, unquoted integer column. Read the LAST
+        // comma-separated field (not the 2nd) so a customer_id that the prover
+        // RFC-4180-quoted because it contains commas (e.g. `"acme,inc",100`) still
+        // parses correctly. The id value itself is unused — the leaf id is the
+        // data-row index below — so it is never parsed here.
         let col = line
-            .split(',')
-            .nth(1)
+            .rsplit(',')
+            .next()
             .ok_or_else(|| anyhow!("malformed row: {line}"))?;
-        let balance: i64 = col.trim().parse().with_context(|| format!("balance in: {line}"))?;
+        let balance: i64 = col
+            .trim()
+            .parse()
+            .with_context(|| format!("balance in: {line}"))?;
         // 0-based, contiguous id per *data* row (skips the header and blank
         // lines), so the leaf id matches the index Phase 5 uses to rebuild the
         // inclusion path. Must not be the raw file-line index.
@@ -94,21 +106,38 @@ fn build_input(args: &[String]) -> Result<GuestInput> {
     let timestamp = arg_u64(args, "--ts").unwrap_or(0);
     let liability: i128 = ledger.iter().map(|e| e.balance as i128).sum();
 
-    // Reserve binding. With `--reserves <file>` R is read LIVE from Stellar
-    // testnet at a fixed ledger sequence (Phase 4) and bound into the proof.
-    // Otherwise fall back to a covering margin for local development.
-    let (reserve_total, reserve_sequence) = if let Some(rfile) = arg_str(args, "--reserves") {
-        let r = reserves::read_reserves(&rfile)?;
-        println!("live reserve read bound @ ledger sequence {}:", r.sequence);
-        for (a, bal, modified) in &r.per_account {
-            println!("  {a}  {bal} stroops (last modified @ ledger {modified})");
-        }
-        (r.total, r.sequence)
-    } else {
-        let margin = arg_u64(args, "--margin").unwrap_or(0);
-        let seq = arg_u64(args, "--seq").unwrap_or(0) as u32;
-        ((liability.max(0) as u64).saturating_add(margin), seq)
-    };
+    // Reserve binding. With `--reserves <file>` the PER-ACCOUNT balances are read
+    // LIVE from Stellar testnet at a fixed ledger sequence (Phase 4) and bound into
+    // the proof; the guest sums them in-circuit to derive R (so the host supplies
+    // only the components, never the total). Otherwise fall back to a single
+    // covering-margin synthetic account for local development.
+    let (reserve_balances, reserve_sequence): (Vec<u64>, u32) =
+        if let Some(rfile) = arg_str(args, "--reserves") {
+            let r = reserves::read_reserves(&rfile)?;
+            println!("live reserve read bound @ ledger sequence {}:", r.sequence);
+            for (a, bal, modified) in &r.per_account {
+                println!("  {a}  {bal} stroops (last modified @ ledger {modified})");
+            }
+            let balances = r.per_account.iter().map(|(_, bal, _)| *bal).collect();
+            (balances, r.sequence)
+        } else {
+            let margin = arg_u64(args, "--margin").unwrap_or(0);
+            // `--seq` is a u32 ledger sequence; reject an out-of-range value rather
+            // than wrapping it into a different (wrong) bound sequence.
+            let seq_u64 = arg_u64(args, "--seq").unwrap_or(0);
+            let seq = u32::try_from(seq_u64)
+                .map_err(|_| anyhow!("--seq {seq_u64} does not fit a u32 ledger sequence"))?;
+            // Clamp negatives to 0, then convert checked so a liability beyond u64
+            // errors clearly instead of silently wrapping into a bogus reserve total.
+            let liability_u64 = u64::try_from(liability.max(0))
+                .map_err(|_| anyhow!("liability {liability} exceeds u64 reserve total"))?;
+            (vec![liability_u64.saturating_add(margin)], seq)
+        };
+
+    // Host-side total for display and for the backend prover worker, which parses
+    // the `reserve_total=` field of this line. The guest re-derives R from
+    // `reserve_balances` independently; this number is informational, not trusted.
+    let reserve_total: u128 = reserve_balances.iter().map(|b| *b as u128).sum();
 
     println!(
         "ledger: {} accounts | liability(host)={} | reserve_total={} | seq={} | ts={}",
@@ -121,7 +150,7 @@ fn build_input(args: &[String]) -> Result<GuestInput> {
 
     Ok(GuestInput {
         ledger,
-        reserve_total,
+        reserve_balances,
         reserve_sequence,
         timestamp,
     })
@@ -272,6 +301,16 @@ fn stellar_invoke(network: &str, source: &str, args: &[&str]) -> Result<String> 
 }
 
 fn cmd_submit(args: &[String]) -> Result<()> {
+    // The on-chain path must bind R to live reserves — never the local-dev
+    // covering-margin fallback. Refuse to submit an attestation whose reserve
+    // total was fabricated rather than read from Stellar.
+    if arg_str(args, "--reserves").is_none() {
+        bail!(
+            "submit requires --reserves <file>: an on-chain attestation must bind the reserve \
+             total to live Stellar balances, not the local-dev margin fallback (that fallback is \
+             only for `exec`/`prove`)"
+        );
+    }
     let input = build_input(args)?;
     let receipt = prove(&input, true)?;
     let out = decode_journal(&receipt)?;
@@ -311,8 +350,17 @@ fn cmd_submit(args: &[String]) -> Result<()> {
         &network,
         &source,
         &[
-            "--id", &app, "--send=yes", "--", "submit", "--seal", &art.seal, "--public_outputs",
-            &art.public_outputs, "--prover", &prover,
+            "--id",
+            &app,
+            "--send=yes",
+            "--",
+            "submit",
+            "--seal",
+            &art.seal,
+            "--public_outputs",
+            &art.public_outputs,
+            "--prover",
+            &prover,
         ],
     )?;
     println!("submit returned attestation id: {id}");
@@ -321,17 +369,49 @@ fn cmd_submit(args: &[String]) -> Result<()> {
     let latest = stellar_invoke(&network, &source, &["--id", &app, "--", "latest"])?;
     println!("{latest}");
 
-    // Confirm the stored root matches the proof we just submitted.
-    let want_root = format!("\"{}\"", hex(&out.root));
-    if latest.contains(&want_root) {
-        println!("\nOK: latest() attestation root matches the submitted proof.");
-    } else {
-        bail!(
-            "latest() root did not match the submitted proof root 0x{}",
-            hex(&out.root)
-        );
-    }
+    // Confirm the stored root matches the proof we just submitted. The previous
+    // implementation did a raw substring match over the CLI text, which a
+    // coincidental substring elsewhere in the output could satisfy. Instead, parse
+    // the `latest()` result as JSON and compare the `root` field structurally.
+    confirm_latest_root(&latest, &out.root)?;
     Ok(())
+}
+
+/// Confirm that the `root` field of a `latest()` result equals `want_root`.
+///
+/// `stellar contract invoke` prints the function's return value as JSON on
+/// stdout. `latest()` returns `Option<Attestation>`, so a successful read is a
+/// JSON object carrying a `"root"` field — a `BytesN<32>` rendered as a hex
+/// string. We decode that field and compare it to the proof root structurally,
+/// so an unrelated substring elsewhere in the output cannot pass the check.
+///
+/// If the output is not the expected JSON shape we fall back to a *precise*
+/// match on the exact `"root":"<hex>"` JSON field rather than a bare substring,
+/// so the confirmation can never be satisfied by a coincidental hex run.
+fn confirm_latest_root(latest: &str, want_root: &[u8; 32]) -> Result<()> {
+    let want_hex = hex(want_root);
+    let matched = match serde_json::from_str::<serde_json::Value>(latest) {
+        Ok(value) => value
+            .get("root")
+            .and_then(|r| r.as_str())
+            // BytesN hex may be upper/lower case depending on CLI version.
+            .map(|got| got.eq_ignore_ascii_case(&want_hex))
+            .unwrap_or(false),
+        // Not JSON we can parse: tighten the substring to the exact JSON field
+        // (`"root":"<hex>"`, tolerant of whitespace around the colon) instead of
+        // matching the hex anywhere in the text.
+        Err(_) => {
+            let needle_a = format!("\"root\":\"{want_hex}\"");
+            let needle_b = format!("\"root\": \"{want_hex}\"");
+            latest.contains(&needle_a) || latest.contains(&needle_b)
+        }
+    };
+    if matched {
+        println!("\nOK: latest() attestation root matches the submitted proof.");
+        Ok(())
+    } else {
+        bail!("latest() root did not match the submitted proof root 0x{want_hex}");
+    }
 }
 
 /// Build the Poseidon2 Merkle-sum tree over a ledger and emit the rows the web
@@ -340,15 +420,17 @@ fn cmd_submit(args: &[String]) -> Result<()> {
 /// with its hash and subtree sum).
 ///
 /// The output is a single idempotent SQL file (`TRUNCATE` + batched `INSERT`s)
-/// that loads into the schema in `web/db/schema.sql`. The printed root must equal
-/// the on-chain attestation root for the same ledger — that is what ties the
-/// served paths to the proof. This writes only generated/derived data; the
-/// contract stays the source of truth for the attestation.
+/// that loads into the backend's schema (`backend/migrations/0001_init.sql`). The
+/// printed root must equal the on-chain attestation root for the same ledger —
+/// that is what ties the served paths to the proof. This writes only
+/// generated/derived data; the contract stays the source of truth.
+///
+/// Note: this is a standalone utility. The normal path is the backend's operator
+/// API (it owns Neon and ingests ledgers itself); this stays for offline use.
 fn cmd_export(args: &[String]) -> Result<()> {
     let path = arg_str(args, "--ledger").ok_or_else(|| anyhow!("--ledger <csv> required"))?;
-    let out = arg_str(args, "--out").unwrap_or_else(|| {
-        format!("{}/../web/db/seed.sql", env!("CARGO_MANIFEST_DIR"))
-    });
+    let out = arg_str(args, "--out")
+        .unwrap_or_else(|| format!("{}/../seed.sql", env!("CARGO_MANIFEST_DIR")));
 
     // Read the ledger, preserving the customer_id string the UI looks up by, and
     // assigning the same 0-based leaf index the tree (and the guest) use.
@@ -365,7 +447,9 @@ fn cmd_export(args: &[String]) -> Result<()> {
             .ok_or_else(|| anyhow!("malformed row: {line}"))?
             .trim()
             .to_string();
-        let bal_col = cols.next().ok_or_else(|| anyhow!("malformed row: {line}"))?;
+        let bal_col = cols
+            .next()
+            .ok_or_else(|| anyhow!("malformed row: {line}"))?;
         let balance: i64 = bal_col
             .trim()
             .parse()
@@ -387,8 +471,12 @@ fn cmd_export(args: &[String]) -> Result<()> {
 
     let mut sql = String::new();
     sql.push_str("-- Generated by `solvent export`. Generated customer ledger +\n");
-    sql.push_str("-- derived Poseidon2 Merkle-sum nodes. Load into web/db/schema.sql.\n");
-    sql.push_str(&format!("-- ledger root = 0x{} | accounts = {}\n", hex(&root), rows.len()));
+    sql.push_str("-- derived Poseidon2 Merkle-sum nodes. Load into the backend schema (backend/migrations/0001_init.sql).\n");
+    sql.push_str(&format!(
+        "-- ledger root = 0x{} | accounts = {}\n",
+        hex(&root),
+        rows.len()
+    ));
     sql.push_str("BEGIN;\n");
     sql.push_str("TRUNCATE ledger_entries, merkle_nodes;\n");
 
@@ -396,16 +484,16 @@ fn cmd_export(args: &[String]) -> Result<()> {
     write_insert(
         &mut sql,
         "INSERT INTO ledger_entries (customer_id, leaf_index, balance) VALUES",
-        rows.iter().map(|(cid, idx, bal)| {
-            format!("('{}', {}, {})", cid.replace('\'', "''"), idx, bal)
-        }),
+        rows.iter()
+            .map(|(cid, idx, bal)| format!("('{}', {}, {})", cid.replace('\'', "''"), idx, bal)),
     );
 
     // merkle_nodes (level, idx, hash, subtree_sum), batched.
     let node_values = levels.iter().enumerate().flat_map(|(level, nodes)| {
-        nodes.iter().enumerate().map(move |(idx, n)| {
-            format!("({}, {}, '{}', {})", level, idx, hex(&n.hash), n.sum)
-        })
+        nodes
+            .iter()
+            .enumerate()
+            .map(move |(idx, n)| format!("({}, {}, '{}', {})", level, idx, hex(&n.hash), n.sum))
     });
     write_insert(
         &mut sql,
@@ -417,14 +505,23 @@ fn cmd_export(args: &[String]) -> Result<()> {
 
     let out_path = PathBuf::from(&out);
     if let Some(parent) = out_path.parent() {
-        std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
     }
     std::fs::write(&out_path, sql).with_context(|| format!("writing {}", out_path.display()))?;
 
     let node_count: usize = levels.iter().map(|l| l.len()).sum();
-    println!("exported {} accounts, {} merkle nodes, {} levels", rows.len(), node_count, levels.len());
+    println!(
+        "exported {} accounts, {} merkle nodes, {} levels",
+        rows.len(),
+        node_count,
+        levels.len()
+    );
     println!("  root           = 0x{}", hex(&root));
-    println!("  liability L    = {} (private; for operator cross-check only)", liability);
+    println!(
+        "  liability L    = {} (private; for operator cross-check only)",
+        liability
+    );
     println!("  wrote SQL to   {}", out_path.display());
     println!("  the root above must equal the on-chain attestation root for this ledger.");
     Ok(())
@@ -464,7 +561,17 @@ fn cmd_reserves(args: &[String]) -> Result<()> {
             bal
         );
     }
-    println!("R = {} stroops ({} XLM)", r.total, r.total / 10_000_000);
+    println!(
+        "R = {} stroops ({} XLM, native)",
+        r.total,
+        r.total / 10_000_000
+    );
+    if r.per_asset.iter().any(|(a, _)| a != "native") {
+        println!("per-asset reserves held (native counts toward coverage; others disclosed):");
+        for (asset, amt) in &r.per_asset {
+            println!("  {asset}  {amt} (1e-7 units)");
+        }
+    }
     Ok(())
 }
 
@@ -473,6 +580,30 @@ fn cmd_reserves(args: &[String]) -> Result<()> {
 fn cmd_image_id() -> Result<()> {
     println!("{}", hex(Digest::from(SOLVENT_GUEST_ID).as_bytes()));
     Ok(())
+}
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("exec") => cmd_exec(&args[2..]),
+        Some("prove") => cmd_prove(&args[2..]),
+        Some("submit") => cmd_submit(&args[2..]),
+        Some("reserves") => cmd_reserves(&args[2..]),
+        Some("export") => cmd_export(&args[2..]),
+        Some("image-id") => cmd_image_id(),
+        _ => {
+            eprintln!(
+                "usage:\n  \
+                 solvent exec     --ledger <csv> [--margin N] [--seq N] [--ts N]\n  \
+                 solvent prove    --ledger <csv> [--margin N] [--seq N] [--ts N] [--groth16]\n  \
+                 solvent submit   --ledger <csv> --reserves <file> [--ts N] [--out DIR]\n  \
+                 solvent reserves --reserves <file>\n  \
+                 solvent export   --ledger <csv> [--out seed.sql]\n  \
+                 solvent image-id"
+            );
+            std::process::exit(2);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -537,7 +668,10 @@ mod tests {
 
     #[test]
     fn arg_str_reads_and_absent() {
-        assert_eq!(arg_str(&s(&["--ledger", "a.csv"]), "--ledger"), Some("a.csv".to_string()));
+        assert_eq!(
+            arg_str(&s(&["--ledger", "a.csv"]), "--ledger"),
+            Some("a.csv".to_string())
+        );
         assert_eq!(arg_str(&s(&["--x", "y"]), "--ledger"), None);
     }
 
@@ -567,6 +701,40 @@ mod tests {
         assert_eq!((entries[0].id, entries[0].balance), (0, 10));
         assert_eq!((entries[1].id, entries[1].balance), (1, 20));
         assert_eq!((entries[2].id, entries[2].balance), (2, 30));
+    }
+
+    #[test]
+    fn read_ledger_does_not_drop_ids_that_look_like_the_header() {
+        // Regression: a real customer_id beginning with "customer_id" (the header
+        // is matched EXACTLY, not by prefix) must be kept as a data row. Dropping it
+        // would shift every later leaf index and understate the proven liability.
+        let p = write_temp(
+            "solvent_test_headerlike.csv",
+            "customer_id,balance\ncustomer_id_007,10\ncustomer_identity,20\ncust-2,30\n",
+        );
+        let entries = read_ledger(p.to_str().unwrap()).unwrap();
+        std::fs::remove_file(&p).ok();
+        assert_eq!(entries.len(), 3);
+        assert_eq!((entries[0].id, entries[0].balance), (0, 10));
+        assert_eq!((entries[1].id, entries[1].balance), (1, 20));
+        assert_eq!((entries[2].id, entries[2].balance), (2, 30));
+    }
+
+    #[test]
+    fn read_ledger_parses_balance_after_a_quoted_comma_id() {
+        // Regression: the prover RFC-4180-quotes a customer_id containing commas
+        // (e.g. `"acme,inc"`). Taking the LAST field as the balance keeps parsing
+        // correct where a naive split-on-first-comma would read `inc"` and fail.
+        let p = write_temp(
+            "solvent_test_quoted.csv",
+            "customer_id,balance\n\"acme,inc\",100\n\"a,b,c\",250\ncust-2,30\n",
+        );
+        let entries = read_ledger(p.to_str().unwrap()).unwrap();
+        std::fs::remove_file(&p).ok();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].balance, 100);
+        assert_eq!(entries[1].balance, 250);
+        assert_eq!(entries[2].balance, 30);
     }
 
     #[test]
@@ -603,7 +771,10 @@ mod tests {
 
     #[test]
     fn read_ledger_malformed_row_is_error() {
-        let p = write_temp("solvent_test_malformed.csv", "customer_id,balance\nnocomma\n");
+        let p = write_temp(
+            "solvent_test_malformed.csv",
+            "customer_id,balance\nnocomma\n",
+        );
         let res = read_ledger(p.to_str().unwrap());
         std::fs::remove_file(&p).ok();
         assert!(res.is_err());
@@ -612,29 +783,5 @@ mod tests {
     #[test]
     fn read_ledger_missing_file_is_error() {
         assert!(read_ledger("/nonexistent/path/solvent_nope.csv").is_err());
-    }
-}
-
-fn main() -> Result<()> {
-    let args: Vec<String> = std::env::args().collect();
-    match args.get(1).map(String::as_str) {
-        Some("exec") => cmd_exec(&args[2..]),
-        Some("prove") => cmd_prove(&args[2..]),
-        Some("submit") => cmd_submit(&args[2..]),
-        Some("reserves") => cmd_reserves(&args[2..]),
-        Some("export") => cmd_export(&args[2..]),
-        Some("image-id") => cmd_image_id(),
-        _ => {
-            eprintln!(
-                "usage:\n  \
-                 solvent exec     --ledger <csv> [--margin N] [--seq N] [--ts N]\n  \
-                 solvent prove    --ledger <csv> [--margin N] [--seq N] [--ts N] [--groth16]\n  \
-                 solvent submit   --ledger <csv> [--margin N] [--seq N] [--ts N] [--out DIR]\n  \
-                 solvent reserves --reserves <file>\n  \
-                 solvent export   --ledger <csv> [--out web/db/seed.sql]\n  \
-                 solvent image-id"
-            );
-            std::process::exit(2);
-        }
     }
 }

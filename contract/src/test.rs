@@ -16,8 +16,9 @@
 
 use super::*;
 use soroban_sdk::{
+    symbol_short,
     testutils::{Address as _, Events as _},
-    symbol_short, vec, Address, Bytes, BytesN, Env, IntoVal,
+    vec, Address, Bytes, BytesN, Env, IntoVal,
 };
 
 /// Mock RISC Zero verifier. `verify` traps unless `journal` matches the value
@@ -239,6 +240,32 @@ fn invalid_receipt_is_rejected_and_stores_nothing() {
 }
 
 #[test]
+fn duplicate_submission_is_rejected_as_replay() {
+    let h = Harness::new();
+    let po = outputs(&h.env, [3u8; 32], true, 123, 7);
+    h.expect_binding(&po);
+
+    // First submission of this proof stores normally.
+    assert_eq!(h.submit(&po), 0);
+    assert_eq!(h.app.count(), 1);
+
+    // Re-feeding the exact same verified seal + public outputs is rejected as a
+    // replay: nothing new is stored and latest() is unchanged. This is what stops
+    // a public, already-verified proof from being replayed to mint a duplicate
+    // attestation or reset latest() to stale data.
+    let res = h.app.try_submit(&h.seal, &po, &h.prover);
+    assert!(res.is_err());
+    assert_eq!(h.app.count(), 1);
+    assert_eq!(h.app.latest().unwrap().timestamp, 123);
+
+    // A genuinely different proof (new journal) still goes through.
+    let po2 = outputs(&h.env, [4u8; 32], true, 200, 8);
+    h.expect_binding(&po2);
+    assert_eq!(h.submit(&po2), 1);
+    assert_eq!(h.app.count(), 2);
+}
+
+#[test]
 fn tampered_public_outputs_break_the_binding() {
     let h = Harness::new();
     // Bind the verifier to the genuine outputs...
@@ -305,7 +332,10 @@ fn set_verifier_rotates_the_pinned_verifier() {
 
     let id = h.submit(&po);
     assert_eq!(id, 0);
-    assert_eq!(h.app.latest().unwrap().root, BytesN::from_array(&h.env, &[4u8; 32]));
+    assert_eq!(
+        h.app.latest().unwrap().root,
+        BytesN::from_array(&h.env, &[4u8; 32])
+    );
 }
 
 #[test]
@@ -347,8 +377,8 @@ fn admin_calls_require_authorization() {
 
 // --------------------------- Phase 5: inclusion ----------------------------
 
-use soroban_sdk::Vec as SVec;
 use solvent_crypto::{build_levels, build_root, inclusion_path, Poseidon2};
+use soroban_sdk::Vec as SVec;
 
 /// Submit an attestation whose root is `root`, so `latest()` returns it. Reuses
 /// the real `submit` path (binding + parsing), just with a chosen root.
@@ -389,7 +419,10 @@ fn included_leaf_returns_true_excluded_returns_false() {
     let levels = build_levels(&pos, &leaves);
 
     submit_root(&h, root);
-    assert_eq!(h.app.latest().unwrap().root, BytesN::from_array(&h.env, &root));
+    assert_eq!(
+        h.app.latest().unwrap().root,
+        BytesN::from_array(&h.env, &root)
+    );
 
     // Every committed leaf resolves to the attested root — via latest() and via
     // the specific attestation id (0).
@@ -417,7 +450,10 @@ fn included_leaf_returns_true_excluded_returns_false() {
     assert_eq!(h.app.check_inclusion(&999u64, &123u64, &cpath0), false);
 
     // A nonexistent attestation id yields false (never traps).
-    assert_eq!(h.app.check_inclusion_at(&7u32, &0u64, &5u64, &cpath0), false);
+    assert_eq!(
+        h.app.check_inclusion_at(&7u32, &0u64, &5u64, &cpath0),
+        false
+    );
 }
 
 #[test]
@@ -438,7 +474,10 @@ fn poseidon2_reproduces_shared_test_vector() {
             b
         }),
     );
-    assert_eq!(solvent_crypto::fr_to_be_bytes(&h), solvent_crypto::test_vector());
+    assert_eq!(
+        solvent_crypto::fr_to_be_bytes(&h),
+        solvent_crypto::test_vector()
+    );
 }
 
 // ------------------------- attestation storage / ids -----------------------
@@ -520,7 +559,10 @@ fn root_all_ff_roundtrips_through_storage() {
     let po = outputs(&h.env, [0xff; 32], true, 1, 1);
     h.expect_binding(&po);
     h.submit(&po);
-    assert_eq!(h.app.latest().unwrap().root, BytesN::from_array(&h.env, &[0xff; 32]));
+    assert_eq!(
+        h.app.latest().unwrap().root,
+        BytesN::from_array(&h.env, &[0xff; 32])
+    );
 }
 
 // ------------------------------ malformed input ----------------------------
@@ -647,7 +689,13 @@ fn submit_false_result_event_reflects_false() {
         (
             h.app.address.clone(),
             (symbol_short!("submit"), 0u32).into_val(&h.env),
-            (false, BytesN::from_array(&h.env, &[2u8; 32]), h.prover.clone(), 3u32, 9u64)
+            (
+                false,
+                BytesN::from_array(&h.env, &[2u8; 32]),
+                h.prover.clone(),
+                3u32,
+                9u64,
+            )
                 .into_val(&h.env),
         ),
     ];
@@ -702,8 +750,15 @@ fn set_admin_requires_new_admin_auth() {
             },
         }])
         .try_set_admin(&new_admin);
-    assert!(res.is_err(), "transfer without the new admin's auth must fail");
-    assert_eq!(app.admin(), admin, "admin unchanged after rejected transfer");
+    assert!(
+        res.is_err(),
+        "transfer without the new admin's auth must fail"
+    );
+    assert_eq!(
+        app.admin(),
+        admin,
+        "admin unchanged after rejected transfer"
+    );
 }
 
 // ------------------------------ rotation behavior --------------------------
@@ -730,27 +785,6 @@ fn pause_is_idempotent() {
     h.expect_binding(&po);
     assert!(h.app.try_submit(&h.seal, &po, &h.prover).is_err());
     assert_eq!(h.app.count(), 0);
-}
-
-// ----------------------- raw Phase 1 verify_receipt ------------------------
-
-#[test]
-fn verify_receipt_accepts_matching_journal() {
-    let h = Harness::new();
-    let journal = BytesN::from_array(&h.env, &[0x42; 32]);
-    mock_verifier::MockVerifierClient::new(&h.env, &h.verifier).set(&journal);
-    // Returns normally (no trap) when the verifier accepts.
-    h.app.verify_receipt(&h.verifier, &h.seal, &h.image_id, &journal);
-}
-
-#[test]
-fn verify_receipt_rejects_wrong_journal() {
-    let h = Harness::new();
-    let expected = BytesN::from_array(&h.env, &[0x42; 32]);
-    mock_verifier::MockVerifierClient::new(&h.env, &h.verifier).set(&expected);
-    let wrong = BytesN::from_array(&h.env, &[0x99; 32]);
-    let res = h.app.try_verify_receipt(&h.verifier, &h.seal, &h.image_id, &wrong);
-    assert!(res.is_err());
 }
 
 // --------------------------- inclusion edge cases --------------------------
@@ -793,17 +827,29 @@ fn check_inclusion_tampered_sibling_and_side_are_false() {
 
     // Genuine path resolves true.
     let path = inclusion_path(&levels, 0).unwrap();
-    assert_eq!(h.app.check_inclusion(&0u64, &5u64, &to_contract_path(&h.env, &path)), true);
+    assert_eq!(
+        h.app
+            .check_inclusion(&0u64, &5u64, &to_contract_path(&h.env, &path)),
+        true
+    );
 
     // Tampered sibling hash -> false.
     let mut t = path.clone();
     t[0].sibling_hash[0] ^= 0xff;
-    assert_eq!(h.app.check_inclusion(&0u64, &5u64, &to_contract_path(&h.env, &t)), false);
+    assert_eq!(
+        h.app
+            .check_inclusion(&0u64, &5u64, &to_contract_path(&h.env, &t)),
+        false
+    );
 
     // Flipped side flag -> false.
     let mut s = path.clone();
     s[0].current_is_left = !s[0].current_is_left;
-    assert_eq!(h.app.check_inclusion(&0u64, &5u64, &to_contract_path(&h.env, &s)), false);
+    assert_eq!(
+        h.app
+            .check_inclusion(&0u64, &5u64, &to_contract_path(&h.env, &s)),
+        false
+    );
 }
 
 #[test]
@@ -828,7 +874,10 @@ fn check_inclusion_at_uses_historical_root() {
     // ...but NOT against the latest (tree B)...
     assert_eq!(h.app.check_inclusion(&0u64, &5u64, &path_a), false);
     // ...nor against attestation 1 explicitly.
-    assert_eq!(h.app.check_inclusion_at(&1u32, &0u64, &5u64, &path_a), false);
+    assert_eq!(
+        h.app.check_inclusion_at(&1u32, &0u64, &5u64, &path_a),
+        false
+    );
 }
 
 #[test]
@@ -836,7 +885,10 @@ fn check_inclusion_at_nonexistent_attestation_is_false() {
     let h = Harness::new();
     submit_root(&h, [1u8; 32]);
     let empty: SVec<InclusionStep> = SVec::new(&h.env);
-    assert_eq!(h.app.check_inclusion_at(&99u32, &0u64, &5u64, &empty), false);
+    assert_eq!(
+        h.app.check_inclusion_at(&99u32, &0u64, &5u64, &empty),
+        false
+    );
 }
 
 #[test]

@@ -5,10 +5,18 @@
 //! the host crate integrates with Stellar, so the backend trusts exactly the same
 //! path the rest of the project already verifies on testnet.
 
+use std::time::Duration;
+
 use anyhow::{anyhow, bail, Context, Result};
 use tokio::process::Command;
 
 use super::StellarConfig;
+
+/// Hard wall-clock cap on a single `stellar` CLI invocation. The public on-chain
+/// routes have only `MAX_CONCURRENT_ONCHAIN` slots; without a timeout a stalled
+/// RPC would pin a slot indefinitely and starve every other caller. On elapse the
+/// child is killed (via `kill_on_drop`) and the call surfaces as an upstream error.
+const CLI_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// An attestation as read from the contract.
 #[derive(Debug, Clone)]
@@ -54,10 +62,18 @@ async fn invoke_read(
         .arg(contract_id)
         .arg("--");
     cmd.args(call_args);
+    // Ensure the child is reaped if the timeout fires (or the future is dropped).
+    cmd.kill_on_drop(true);
 
-    let output = cmd
-        .output()
+    let output = tokio::time::timeout(CLI_TIMEOUT, cmd.output())
         .await
+        .map_err(|_| {
+            anyhow!(
+                "{} contract invoke timed out after {}s",
+                cfg.cli,
+                CLI_TIMEOUT.as_secs()
+            )
+        })?
         .with_context(|| format!("running {} contract invoke", cfg.cli))?;
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -143,7 +159,10 @@ pub async fn contract_info(
     let cfg_out = invoke_read(cfg, source, contract_id, &["config"]).await?;
     let v: serde_json::Value = serde_json::from_str(cfg_out.trim())
         .with_context(|| format!("parsing config() JSON: {cfg_out}"))?;
-    let admin = v["admin"].as_str().ok_or_else(|| anyhow!("config missing `admin`"))?.to_string();
+    let admin = v["admin"]
+        .as_str()
+        .ok_or_else(|| anyhow!("config missing `admin`"))?
+        .to_string();
     let verifier = v["verifier"]
         .as_str()
         .ok_or_else(|| anyhow!("config missing `verifier`"))?
@@ -152,7 +171,9 @@ pub async fn contract_info(
         .as_str()
         .ok_or_else(|| anyhow!("config missing `image_id`"))?
         .to_string();
-    let paused = v["paused"].as_bool().ok_or_else(|| anyhow!("config missing `paused`"))?;
+    let paused = v["paused"]
+        .as_bool()
+        .ok_or_else(|| anyhow!("config missing `paused`"))?;
 
     let version = parse_int(&invoke_read(cfg, source, contract_id, &["version"]).await?)
         .ok_or_else(|| anyhow!("version() returned unparseable output"))?;
@@ -180,13 +201,15 @@ fn parse_attestation(out: &str) -> Result<Option<OnchainAttestation>> {
     if trimmed.is_empty() || trimmed == "null" {
         return Ok(None);
     }
-    let v: serde_json::Value =
-        serde_json::from_str(trimmed).with_context(|| format!("parsing attestation JSON: {trimmed}"))?;
+    let v: serde_json::Value = serde_json::from_str(trimmed)
+        .with_context(|| format!("parsing attestation JSON: {trimmed}"))?;
     if v.is_null() {
         return Ok(None);
     }
 
-    let result = v["result"].as_bool().ok_or_else(|| anyhow!("missing `result`"))?;
+    let result = v["result"]
+        .as_bool()
+        .ok_or_else(|| anyhow!("missing `result`"))?;
     let timestamp = json_int(&v["timestamp"]).ok_or_else(|| anyhow!("missing `timestamp`"))?;
     let reserve_sequence =
         json_int(&v["reserve_sequence"]).ok_or_else(|| anyhow!("missing `reserve_sequence`"))?;

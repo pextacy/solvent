@@ -17,6 +17,11 @@ use uuid::Uuid;
 use crate::error::AppError;
 use crate::state::AppState;
 
+/// Minimum age (seconds) of a key's recorded `last_used_at` before the extractor
+/// rewrites it. Debounces the per-request touch off the hot path (see
+/// `from_request_parts`).
+const LAST_USED_DEBOUNCE_SECS: i64 = 60;
+
 /// The authenticated caller for a request.
 #[derive(Debug, Clone)]
 pub struct Principal {
@@ -46,11 +51,7 @@ impl Principal {
     /// Require that the caller may act on `custodian_id` at `scope`. The global
     /// admin always passes; an API key must be bound to that custodian and hold a
     /// scope that satisfies `scope`.
-    pub fn require_custodian_scope(
-        &self,
-        custodian_id: Uuid,
-        scope: &str,
-    ) -> Result<(), AppError> {
+    pub fn require_custodian_scope(&self, custodian_id: Uuid, scope: &str) -> Result<(), AppError> {
         if self.kind == PrincipalKind::Admin {
             return Ok(());
         }
@@ -76,10 +77,11 @@ impl FromRequestParts<AppState> for Principal {
     ) -> Result<Self, Self::Rejection> {
         let token = bearer_token(parts).ok_or(AppError::Unauthorized)?;
 
-        // The global admin secret is compared in constant time-ish via hashing.
+        // The global admin secret is matched on the SHA-256 of the token, compared
+        // in constant time so neither the secret nor its hash leaks via timing.
         let admin_hash = api_key::hash(state.config().admin_api_key.as_str());
         let presented = api_key::hash(&token);
-        if presented == admin_hash {
+        if api_key::ct_eq(&presented, &admin_hash) {
             return Ok(Principal {
                 kind: PrincipalKind::Admin,
                 scopes: vec![api_key::SCOPE_ADMIN.to_string()],
@@ -92,8 +94,29 @@ impl FromRequestParts<AppState> for Principal {
             .await?
             .ok_or(AppError::Unauthorized)?;
 
-        // Best-effort last-used touch; never fail the request on it.
-        let _ = crate::db::api_keys::touch_used(state.db(), key.id).await;
+        // Best-effort last-used touch, DEBOUNCED. `last_used_at` is a coarse
+        // human-facing signal (minute granularity is plenty), so writing it on
+        // every authenticated request would add a synchronous UPDATE — and the
+        // attendant row churn/WAL — to the hot path of a busy key for no benefit.
+        // Only write when the recorded value is missing or older than the debounce
+        // window. Never fail the request on it.
+        let needs_touch = key
+            .last_used_at
+            .map(|t| {
+                chrono::Utc::now().signed_duration_since(t).num_seconds() >= LAST_USED_DEBOUNCE_SECS
+            })
+            .unwrap_or(true);
+        if needs_touch {
+            let _ = crate::db::api_keys::touch_used(state.db(), key.id).await;
+        }
+
+        // Meter the request for usage-based billing. Per-custodian keys are the
+        // billable principals; counts accumulate in memory and a worker flushes
+        // them to the durable rollup. A key bound to a custodian is the common
+        // case; a key with no custodian binding is not metered.
+        if let Some(custodian_id) = key.custodian_id {
+            state.usage().record(custodian_id, key.id);
+        }
 
         Ok(Principal {
             kind: PrincipalKind::ApiKey(key.id),
@@ -107,7 +130,9 @@ impl FromRequestParts<AppState> for Principal {
 fn bearer_token(parts: &Parts) -> Option<String> {
     let header = parts.headers.get(axum::http::header::AUTHORIZATION)?;
     let value = header.to_str().ok()?;
-    let token = value.strip_prefix("Bearer ").or_else(|| value.strip_prefix("bearer "))?;
+    let token = value
+        .strip_prefix("Bearer ")
+        .or_else(|| value.strip_prefix("bearer "))?;
     let token = token.trim();
     if token.is_empty() {
         None

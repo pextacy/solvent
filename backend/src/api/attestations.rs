@@ -48,13 +48,17 @@ pub async fn latest(
         return Ok(Json(None));
     };
 
-    // Best-effort: derive the contract id index by reading count - 1.
-    let onchain_id = state
+    // Derive the on-chain index from count - 1. If that read fails we must NOT
+    // fabricate an id: defaulting to 0 would upsert the *latest* attestation under
+    // id 0, and the `ON CONFLICT (custodian_id, onchain_id) DO NOTHING` would then
+    // pin wrong data for the real attestation 0. Surface the failure instead of
+    // mirroring a wrong row; the indexer will mirror it correctly later.
+    let count = state
         .stellar()
         .attestation_count(&source, &custodian.contract_id)
         .await
-        .map(|c| (c - 1).max(0))
-        .unwrap_or(0);
+        .map_err(|e| AppError::Upstream(e.to_string()))?;
+    let onchain_id = (count - 1).max(0);
 
     let ledger = db::ledgers::find_by_root(state.db(), custodian.id, &att.root).await?;
     db::attestations::upsert(
@@ -72,7 +76,9 @@ pub async fn latest(
     )
     .await?;
 
-    Ok(Json(db::attestations::latest(state.db(), custodian.id).await?))
+    Ok(Json(
+        db::attestations::latest(state.db(), custodian.id).await?,
+    ))
 }
 
 /// `GET /v1/custodians/:slug/attestations`
@@ -109,6 +115,7 @@ pub async fn contract_info(
         .map_err(|e| AppError::Upstream(e.to_string()))?;
     Ok(Json(json!({
         "contractId": custodian.contract_id,
+        "network": custodian.network,
         "admin": info.admin,
         "verifier": info.verifier,
         "imageId": info.image_id,

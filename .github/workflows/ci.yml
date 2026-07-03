@@ -1,0 +1,261 @@
+name: CI
+
+# Solvent CI.
+#
+# Design goal: keep the default CI FAST and runnable on a stock GitHub runner.
+# The expensive, special-toolchain work is gated, mirroring how the repo's
+# scripts gate the real proof behind RUN_E2E (see scripts/phase6/run_phase6.sh):
+#
+#   * The RISC Zero GUEST STARK build + zkVM proving is CPU-heavy (a ~100-account
+#     proof is ~hours on a laptop, and the STARK->Groth16 wrap needs Docker). It
+#     also needs the `risc0`/`cargo-risczero` toolchain, which is not installed
+#     here. So this workflow does NOT build the guest (`guest/methods`) or the
+#     `host/` crate (which embeds the guest ELF and would trigger that build),
+#     and it does NOT run any proving. Run that step on a GPU/remote prover via
+#     `RUN_E2E=1 scripts/phase6/run_phase6.sh` (or RISC0_PROVER=bonsai).
+#
+#   * The Soroban contract Wasm build needs the `wasm32v1-none` target; we add
+#     it and run the contract's unit tests (they use a mock verifier, so no
+#     proving). We do NOT deploy.
+#
+#   * Anything needing a live database or testnet (the backend's runtime workers,
+#     the e2e scripts) is out of scope for CI — those read real network/Neon
+#     state. CI only compiles + unit-tests the lightweight crates.
+
+# Least privilege: this workflow only checks out, builds, and unit-tests. It needs
+# no write scopes. Pinning it here means PR builds (which run untrusted forked code
+# via npm/cargo build scripts) get a read-only GITHUB_TOKEN instead of the repo
+# default, which may be read/write.
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # Manual trigger for the gated heavy proving job (off by default). Run with
+  # run_heavy=true only on a GPU/remote prover; see the heavy-proof job below.
+  workflow_dispatch:
+    inputs:
+      run_heavy:
+        description: "Run the heavy RISC Zero guest build + proving job"
+        type: boolean
+        default: false
+
+# Cancel superseded runs on the same ref to save CI minutes.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Treat warnings as the default; flip to deny in a hardening pass if desired.
+  RUST_BACKTRACE: 1
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Lightweight Rust crates: format, type-check, and unit-test the crates that
+  # do NOT require the risc0 toolchain or proving.
+  #
+  #   crypto/    — Poseidon2 + Merkle-sum tree + the build-blocking test vector.
+  #   contract/  — Soroban verifier contract (unit tests use a mock verifier).
+  #   gate/      — Soroban issuer gate (deployed consumer; tests use a mock Solvent).
+  #   backend/   — axum service; standalone Cargo project (its own Cargo.lock).
+  #   ledger/    — customer ledger generator.
+  #
+  # NOT built here: guest/methods and host/ — they pull in the risc0 guest build
+  # (heavy + special toolchain). See the header comment.
+  # ---------------------------------------------------------------------------
+  rust:
+    name: Rust (lightweight crates)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          # Soroban SDK 26 rejects wasm32-unknown-unknown; the contract targets
+          # wasm32v1-none (see docs/CLAUDE.md). Add it so the contract compiles.
+          targets: wasm32v1-none
+
+      - name: Cache cargo registry + build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            crypto/target
+            contract/target
+            gate/target
+            ledger/target
+            backend/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+
+      # --- formatting ---------------------------------------------------------
+      - name: cargo fmt --check (crypto)
+        run: cargo fmt --check --manifest-path crypto/Cargo.toml
+      - name: cargo fmt --check (contract)
+        run: cargo fmt --check --manifest-path contract/Cargo.toml
+      - name: cargo fmt --check (gate)
+        run: cargo fmt --check --manifest-path gate/Cargo.toml
+      - name: cargo fmt --check (ledger)
+        run: cargo fmt --check --manifest-path ledger/Cargo.toml
+      - name: cargo fmt --check (backend)
+        run: cargo fmt --check --manifest-path backend/Cargo.toml
+
+      # --- linting: clippy as a hard gate (-D warnings). The `clippy` component is
+      #     installed above; run it on every lightweight crate so lint regressions
+      #     fail the build instead of accumulating silently.
+      - name: cargo clippy (crypto)
+        run: cargo clippy --all-targets --manifest-path crypto/Cargo.toml -- -D warnings
+      - name: cargo clippy (contract)
+        run: cargo clippy --all-targets --manifest-path contract/Cargo.toml -- -D warnings
+      - name: cargo clippy (gate)
+        run: cargo clippy --all-targets --manifest-path gate/Cargo.toml -- -D warnings
+      - name: cargo clippy (ledger)
+        run: cargo clippy --all-targets --manifest-path ledger/Cargo.toml -- -D warnings
+      - name: cargo clippy (backend)
+        run: cargo clippy --all-targets --manifest-path backend/Cargo.toml -- -D warnings
+
+      # --- crypto: the shared hash. Its tests include the build-blocking test
+      #     vector + the zkhash cross-check, so this is the highest-value job.
+      - name: cargo test (crypto)
+        run: cargo test --release --manifest-path crypto/Cargo.toml
+
+      # --- contract: unit tests run the real submit + check_inclusion path
+      #     against a MOCK verifier (no proving). Also confirm the Wasm builds.
+      - name: cargo test (contract)
+        run: cargo test --release --manifest-path contract/Cargo.toml
+      - name: cargo build --target wasm32v1-none (contract)
+        run: cargo build --release --target wasm32v1-none --manifest-path contract/Cargo.toml
+
+      # --- gate: the deployed on-chain consumer. Unit tests use a MOCK Solvent
+      #     contract (no proving). Also confirm its Wasm builds for deployment.
+      - name: cargo test (gate)
+        run: cargo test --release --manifest-path gate/Cargo.toml
+      - name: cargo build --target wasm32v1-none (gate)
+        run: cargo build --release --target wasm32v1-none --manifest-path gate/Cargo.toml
+
+      # --- ledger: type-check + test the generator.
+      - name: cargo test (ledger)
+        run: cargo test --manifest-path ledger/Cargo.toml
+
+      # --- backend: type-check only. `cargo check` keeps CI light and avoids
+      #     needing a live DATABASE_URL (sqlx here uses runtime-checked queries,
+      #     so no compile-time DB connection is required).
+      - name: cargo check (backend)
+        run: cargo check --manifest-path backend/Cargo.toml
+
+  # ---------------------------------------------------------------------------
+  # GATED: the heavy RISC Zero guest STARK build + proving. OFF by default.
+  #
+  # This job is a placeholder that only runs when manually dispatched with
+  # run_heavy=true. It is NOT wired to a real proving step here because a stock
+  # GitHub runner has no GPU and the risc0 toolchain install + proof would take
+  # hours (and the Groth16 wrap needs Docker). To actually prove, run
+  # `RUN_E2E=1 scripts/phase6/run_phase6.sh` on a GPU/remote prover, or point
+  # risc0 at Bonsai (RISC0_PROVER=bonsai). Kept here, gated, so the gate is
+  # documented and discoverable rather than silently omitted.
+  # ---------------------------------------------------------------------------
+  heavy-proof:
+    name: RISC Zero guest + proving (gated, manual)
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_heavy }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "Heavy guest STARK build + proving is intentionally not run in CI."
+          echo "See scripts/phase6/run_phase6.sh (RUN_E2E=1) for the real e2e pass."
+
+  # ---------------------------------------------------------------------------
+  # Web app: install deps against the lockfile and type-check + build.
+  # ---------------------------------------------------------------------------
+  web:
+    name: Web (Next.js)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: npm ci
+        run: npm ci
+
+      # tsc --noEmit is the cheap correctness gate (strict type-check, no build).
+      - name: tsc --noEmit
+        run: npx tsc --noEmit
+
+      # Full production build. Route handlers read the backend at request time,
+      # so no backend/DB is needed at build time.
+      - name: next build
+        run: npm run build
+        env:
+          NEXT_TELEMETRY_DISABLED: "1"
+
+  # ---------------------------------------------------------------------------
+  # Docker: verify the deployable production images actually build. This is the
+  # real artifact the project ships, so a broken Dockerfile is a release blocker.
+  #
+  # A full in-image release compile of the backend is heavy, so this runs ONLY on
+  # push to main (post-merge), NOT on every PR — keeping PR feedback fast while
+  # still guarding the artifact on the default branch. The backend image expects
+  # the REPO ROOT as its build context (it copies the sibling `crypto/` crate by
+  # path); the web image's context is `web/`.
+  # ---------------------------------------------------------------------------
+  docker:
+    name: Docker images build
+    if: ${{ github.event_name == 'push' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build backend image
+        run: docker build -f backend/Dockerfile -t solvent-backend:ci .
+
+      - name: Build web image
+        run: docker build -f web/Dockerfile -t solvent-web:ci web
+
+  # ---------------------------------------------------------------------------
+  # Dependency vulnerability audit (cargo-audit) over the network-facing backend's
+  # locked dependency tree. Justified ignores for unreachable/unfixable transitive
+  # advisories live in backend/.cargo/audit.toml, with the reasoning recorded there.
+  # ---------------------------------------------------------------------------
+  security-audit:
+    name: Dependency audit (cargo-audit)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      # Runs in backend/ so it picks up backend/.cargo/audit.toml.
+      - name: cargo audit (backend)
+        run: cargo audit
+        working-directory: backend
+
+  # ---------------------------------------------------------------------------
+  # Shell scripts: the deploy/operate path (scripts/) is production tooling, so
+  # static-check it. ubuntu-latest ships shellcheck preinstalled.
+  # ---------------------------------------------------------------------------
+  shellcheck:
+    name: Shellcheck (deploy scripts)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck
+        run: shellcheck -S warning $(find scripts -name '*.sh')

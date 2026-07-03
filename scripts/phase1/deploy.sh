@@ -27,8 +27,12 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
 cd "$root"
+# NOTE: scripts/deployments.env is gitignored (it is rewritten in place below and
+# is the most likely future secret-leak vector). The tracked template is
+# scripts/deployments.env.example — copy it to scripts/deployments.env on a fresh
+# checkout. We source/rewrite the live on-disk file, never the .example.
 # shellcheck disable=SC1091
-source "$root/scripts/deployments.env"
+source "$root/scripts/lib/deployments_env.sh"
 
 : "${VERIFIER_ID:?set VERIFIER_ID in scripts/deployments.env (the RISC Zero verifier to pin)}"
 STELLAR_SOURCE="${STELLAR_SOURCE:-solvent}"
@@ -53,10 +57,16 @@ echo "deployed solvent-contract: $NEW_APP"
 
 # Persist the new id back into deployments.env (the one source the other scripts
 # and the web app read).
-if grep -q '^APP_ID=' "$root/scripts/deployments.env"; then
-  sed -i '' "s|^APP_ID=.*|APP_ID=$NEW_APP|" "$root/scripts/deployments.env"
+envf="$root/scripts/deployments.env"
+if grep -q '^APP_ID=' "$envf"; then
+  # Portable in-place edit: BSD/macOS sed wants `-i ''` while GNU sed wants `-i`,
+  # so rewrite via a temp file instead and avoid the incompatibility entirely.
+  tmp="$(mktemp)"
+  sed "s|^APP_ID=.*|APP_ID=$NEW_APP|" "$envf" > "$tmp" && mv "$tmp" "$envf"
 else
-  echo "APP_ID=$NEW_APP" >> "$root/scripts/deployments.env"
+  echo "APP_ID=$NEW_APP" >> "$envf"
 fi
 echo "== updated APP_ID in scripts/deployments.env =="
-echo "Set SOLVENT_CONTRACT_ID=$NEW_APP in web/.env.local for the web app."
+echo "The web app does not read a contract id directly — it talks only to the backend"
+echo "(SOLVENT_BACKEND_URL + SOLVENT_CUSTODIAN_SLUG). Register this contract id on the"
+echo "backend custodian (contract_id=$NEW_APP) via the admin API / operator console."

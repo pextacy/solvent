@@ -40,7 +40,7 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$root"
 # shellcheck disable=SC1091
-source "$root/scripts/deployments.env"
+source "$root/scripts/lib/deployments_env.sh"
 
 COUNT="${COUNT:-100}"
 RESERVES_FILE="${RESERVES_FILE:-ledger/reserves.txt}"
@@ -69,7 +69,9 @@ echo "== [2] NEGATIVE leaf BLOCKS proof generation (under-reporting defense) =="
 # `balance >= 0` before building the tree, so the executor must FAIL. We assert
 # the failure: a passing exec here would mean the defense is gone.
 ledger/target/release/gen-ledger --count 8 --seed 1 > "$data/ledger_p6.csv"
-awk -F, 'NR==5{$2=-500000} {print $1","$2}' OFS=, "$data/ledger_p6.csv" > "$data/ledger_p6_neg.csv"
+# Rewrite the balance field in place and re-emit the WHOLE record (OFS=FS=,), so
+# a future CSV column addition can't silently drop data. Same snippet as phase2.
+awk 'BEGIN{FS=OFS=","} NR==5{$2=-500000} {print}' "$data/ledger_p6.csv" > "$data/ledger_p6_neg.csv"
 echo "-- injected negative balance into row 4 of $data/ledger_p6_neg.csv:"
 grep -- "-" "$data/ledger_p6_neg.csv" || true
 if $BIN exec --ledger "$data/ledger_p6_neg.csv" --margin 0 --ts 1700000000 >/dev/null 2>&1; then
@@ -100,10 +102,21 @@ echo "on-chain, then exercise inclusion through the contract. This is the deferr
 echo "heavy step (~hours of STARK proving on a CPU; Groth16 wrap needs Docker)."
 echo
 
+# Derive the prover account from the signing identity so it always matches the
+# key that will sign the submit — otherwise a stale PROVER carried over from
+# deployments.env.example (a hardcoded GACUAX... address) makes the contract's
+# prover-auth check reject the tx after hours of proving. phase3/reprove_submit
+# derive it the same way; fall back to the sourced value only if the CLI/identity
+# isn't available (e.g. just printing the command on an unconfigured machine).
+if PROVER_DERIVED="$(stellar keys address "$STELLAR_SOURCE" 2>/dev/null)"; then
+  PROVER="$PROVER_DERIVED"
+fi
+: "${PROVER:?PROVER is unset and could not be derived from STELLAR_SOURCE}"
+
 E2E_CMD=( env \
   APP_ID="${APP_ID}" STELLAR_SOURCE="${STELLAR_SOURCE}" PROVER="${PROVER}" \
   STELLAR_NETWORK="${STELLAR_NETWORK:-testnet}" \
-  "$BIN" submit --ledger "$data/ledger.csv" --reserves "$RESERVES_FILE" --ts 1700000000 )
+  "$BIN" submit --ledger "$data/ledger.csv" --reserves "$RESERVES_FILE" --ts "$(date +%s)" )
 
 if [[ "${RUN_E2E:-}" == "1" ]]; then
   echo "RUN_E2E=1 — generating the $COUNT-account ledger and running the real proof."
@@ -111,9 +124,10 @@ if [[ "${RUN_E2E:-}" == "1" ]]; then
   ledger/target/release/gen-ledger --count "$COUNT" --seed 1 > "$data/ledger.csv"
   "${E2E_CMD[@]}"
   echo
-  echo "After submit, export the same ledger for the inclusion UI and load Neon:"
-  echo "  $BIN export --ledger $data/ledger.csv --out web/db/seed.sql"
-  echo "  psql \"\$DATABASE_URL\" -f web/db/schema.sql && psql \"\$DATABASE_URL\" -f web/db/seed.sql"
+  echo "After submit, export the same ledger for the inclusion UI and load Neon"
+  echo "(the backend owns Neon and migrates it; this seed is for offline loading):"
+  echo "  $BIN export --ledger $data/ledger.csv --out seed.sql"
+  echo "  psql \"\$DATABASE_URL\" -f backend/migrations/0001_init.sql && psql \"\$DATABASE_URL\" -f seed.sql"
 else
   echo "RUN_E2E is not set — NOT running the heavy proof (this machine is spared)."
   echo "When ready (ideally with remote/GPU proving), run:"

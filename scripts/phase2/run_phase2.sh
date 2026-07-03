@@ -32,8 +32,10 @@ echo "== build =="
 echo "== generate ledgers =="
 ledger/target/release/gen-ledger --count "$COUNT" --seed 1 > "$data/ledger.csv"
 ledger/target/release/gen-ledger --count "$PROVE_COUNT" --seed 1 > "$data/ledger_prove.csv"
-# Negative variant: flip row 4's balance negative.
-awk -F, 'NR==1{print;next} NR==5{print $1",-500000";next} {print}' "$data/ledger.csv" > "$data/ledger_neg.csv"
+# Negative variant: flip row 4's balance (data row 4 -> file line 5) negative.
+# Rewrite the balance field in place and re-emit the WHOLE record (OFS=FS=,), so
+# a future CSV column addition can't silently drop data. Same snippet as phase6.
+awk 'BEGIN{FS=OFS=","} NR==5{$2=-500000} {print}' "$data/ledger.csv" > "$data/ledger_neg.csv"
 
 echo "== exec $COUNT accounts =="
 $BIN exec --ledger "$data/ledger.csv" --margin 1000 --seq 12345 --ts 1700000000

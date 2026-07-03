@@ -6,7 +6,7 @@ use axum::Json;
 
 use crate::api::custodian_or_404;
 use crate::api::dto::{
-    CreateApiKeyRequest, CreateCustodianRequest, CreatedApiKeyResponse,
+    CreateApiKeyRequest, CreateCustodianRequest, CreatedApiKeyResponse, SetPlanRequest,
 };
 use crate::auth::api_key::{self, SCOPE_OPERATOR};
 use crate::auth::Principal;
@@ -47,6 +47,23 @@ pub async fn list_custodians(
 ) -> AppResult<Json<Vec<Custodian>>> {
     principal.require_admin()?;
     Ok(Json(db::custodians::list(state.db()).await?))
+}
+
+/// `PUT /v1/admin/custodians/:slug/plan`
+///
+/// Move a custodian to a subscription tier (admin only). The plan gates
+/// quota-limited features such as the webhook-endpoint count.
+pub async fn set_plan(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(slug): Path<String>,
+    Json(req): Json<SetPlanRequest>,
+) -> AppResult<Json<Custodian>> {
+    principal.require_admin()?;
+    let custodian = custodian_or_404(&state, &slug).await?;
+    let plan = req.validate()?;
+    let updated = db::custodians::set_plan(state.db(), custodian.id, &plan).await?;
+    Ok(Json(updated))
 }
 
 /// `POST /v1/admin/custodians/:slug/api-keys`
@@ -103,7 +120,9 @@ pub async fn list_api_keys(
 ) -> AppResult<Json<Vec<ApiKey>>> {
     principal.require_admin()?;
     let custodian = custodian_or_404(&state, &slug).await?;
-    Ok(Json(db::api_keys::list_for_custodian(state.db(), custodian.id).await?))
+    Ok(Json(
+        db::api_keys::list_for_custodian(state.db(), custodian.id).await?,
+    ))
 }
 
 /// `POST /v1/admin/custodians/:slug/api-keys/:key_id/revoke`

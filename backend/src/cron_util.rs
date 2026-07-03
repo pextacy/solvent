@@ -21,5 +21,7 @@ pub fn next_fire(expr: &str, after: DateTime<Utc>) -> AppResult<DateTime<Utc>> {
 /// Like [`next_fire`] but for worker use where the expression is already trusted;
 /// returns `None` on any parse/scheduling failure instead of an `AppError`.
 pub fn next_fire_opt(expr: &str, after: DateTime<Utc>) -> Option<DateTime<Utc>> {
-    Schedule::from_str(expr).ok().and_then(|s| s.after(&after).next())
+    Schedule::from_str(expr)
+        .ok()
+        .and_then(|s| s.after(&after).next())
 }

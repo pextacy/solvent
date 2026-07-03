@@ -11,6 +11,10 @@ description = "Pinned Poseidon2-over-BN254 parameters, Merkle-sum tree, and shar
 ark-bn254 = { version = "0.4", default-features = false, features = ["scalar_field"] }
 ark-ff = { version = "0.4", default-features = false }
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
+# SHA-256 for the Tier-2 bucketListHash inclusion primitive (no_std). Stellar's
+# ledger-state (bucket list) hashing is SHA-256-based, and RISC Zero ships an
+# accelerated SHA-256, so this is the right primitive to bind reserves on-chain.
+sha2 = { version = "0.10", default-features = false }
 
 [build-dependencies]
 zkhash = "0.2"

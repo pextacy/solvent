@@ -1,0 +1,37 @@
+# Keep build output, secrets, and editor cruft out of the Docker build context.
+# (Build with `docker build -f backend/Dockerfile .` from the repo root so the
+#  sibling crypto/ path dependency is available; this file applies to that
+#  root context as well as a `backend/`-scoped context.)
+
+# Rust build output — large and host-specific; rebuilt in the builder stage.
+target/
+**/target/
+
+# Secrets / local env — NEVER ship these into an image layer.
+.env
+.env.local
+**/.env
+**/.env.local
+
+# Stellar CLI local state (signing keys).
+.stellar/
+**/.stellar/
+
+# Node / web app (not part of the backend image).
+node_modules/
+**/node_modules/
+.next/
+web/
+
+# Generated / runtime artifacts.
+**/logs/
+*.log
+ledger/data/
+web/db/seed.sql
+
+# Docker + VCS + OS noise.
+Dockerfile
+.dockerignore
+.git/
+.github/
+.DS_Store

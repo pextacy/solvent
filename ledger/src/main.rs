@@ -32,6 +32,19 @@ fn arg(args: &[String], key: &str) -> Option<u64> {
         .and_then(|v| v.parse().ok())
 }
 
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let count = arg(&args, "--count").unwrap_or(100);
+    let seed = arg(&args, "--seed").unwrap_or(1);
+
+    let mut rng = SplitMix64(seed);
+    println!("customer_id,balance");
+    for i in 0..count {
+        let balance = rng.next() % 1_000_001; // non-negative, in [0, 1_000_000]
+        println!("cust-{:08},{}", i, balance);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,18 +107,5 @@ mod tests {
     #[test]
     fn arg_key_at_end_is_none() {
         assert_eq!(arg(&s(&["--count"]), "--count"), None);
-    }
-}
-
-fn main() {
-    let args: Vec<String> = env::args().collect();
-    let count = arg(&args, "--count").unwrap_or(100);
-    let seed = arg(&args, "--seed").unwrap_or(1);
-
-    let mut rng = SplitMix64(seed);
-    println!("customer_id,balance");
-    for i in 0..count {
-        let balance = rng.next() % 1_000_001; // non-negative, in [0, 1_000_000]
-        println!("cust-{:08},{}", i, balance);
     }
 }

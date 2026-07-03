@@ -13,6 +13,13 @@
 # Secrets / env
 .env
 .env.local
+# Live deployment env: rewritten in place by deploy.sh and the most likely future
+# secret-leak vector. Tracked template is scripts/deployments.env.example; the
+# live file stays on disk but is not committed.
+scripts/deployments.env
+# Mainnet deployment env (real funded keys) — tracked template is
+# scripts/deployments.mainnet.env.example; the live file is never committed.
+scripts/deployments.mainnet.env
 
 # Node
 node_modules/

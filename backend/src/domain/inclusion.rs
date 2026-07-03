@@ -6,7 +6,7 @@
 //! `check_inclusion`. So recomputing against the on-chain attestation root (which
 //! the indexer mirrors from the chain) yields the same verdict the contract would.
 
-use solvent_crypto::{root_from_path, Node, Poseidon2, PathStep};
+use solvent_crypto::{root_from_path, Node, PathStep, Poseidon2};
 
 use crate::error::{AppError, AppResult};
 
@@ -50,9 +50,17 @@ pub fn assemble_path(
                     "missing Merkle node at level {level}, index {sibling_idx}"
                 ))
             })?;
+        // A subtree sum is a non-negative balance total. A negative value means a
+        // corrupt node row; treat it as an error rather than wrapping to a huge
+        // u64 (which would silently corrupt the recomputed root).
+        let sibling_sum = u64::try_from(node.subtree_sum).map_err(|_| {
+            AppError::Internal(anyhow::anyhow!(
+                "negative subtree_sum at level {level}, index {sibling_idx}; corrupt Merkle node"
+            ))
+        })?;
         path.push(PathStep {
             sibling_hash: parse_hash(&node.hash)?,
-            sibling_sum: node.subtree_sum as u64,
+            sibling_sum,
             current_is_left,
         });
     }
@@ -123,4 +131,85 @@ pub fn tree_node_rows(leaves: &[(u64, u64)]) -> Vec<(i32, i64, String, i64)> {
         }
     }
     rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build a real Poseidon2 Merkle-sum tree from `leaves` (id == leaf_index) and
+    /// return its stored sibling nodes, the root level, and the root hash. Mirrors
+    /// exactly what the backend persists at commit time.
+    fn build(leaves: &[(u64, u64)]) -> (Vec<StoredNode>, i32, String) {
+        let rows = tree_node_rows(leaves);
+        let top = rows.iter().map(|r| r.0).max().unwrap();
+        let root = rows
+            .iter()
+            .find(|r| r.0 == top && r.1 == 0)
+            .map(|r| r.2.clone())
+            .unwrap();
+        let nodes = rows
+            .into_iter()
+            .map(|(level, idx, hash, subtree_sum)| StoredNode {
+                level,
+                idx,
+                hash,
+                subtree_sum,
+            })
+            .collect();
+        (nodes, top, root)
+    }
+
+    #[test]
+    fn path_coords_walks_siblings_and_sides() {
+        assert_eq!(path_coords(2, 2), vec![(0, 3, true), (1, 0, false)]);
+        assert_eq!(path_coords(3, 2), vec![(0, 2, false), (1, 0, false)]);
+        assert_eq!(path_coords(0, 2), vec![(0, 1, true), (1, 1, true)]);
+    }
+
+    #[test]
+    fn inclusion_round_trips_for_every_leaf() {
+        let leaves = [(0u64, 10u64), (1, 20), (2, 30), (3, 40)];
+        let (nodes, top, root) = build(&leaves);
+        for (i, (_id, bal)) in leaves.iter().enumerate() {
+            let path = assemble_path(i as i64, top, &nodes).unwrap();
+            assert!(
+                verify_inclusion(i as i64, *bal, &path, &root).unwrap(),
+                "leaf {i} must verify against the root it helped build"
+            );
+        }
+    }
+
+    #[test]
+    fn wrong_balance_is_a_real_false() {
+        let leaves = [(0u64, 10u64), (1, 20), (2, 30), (3, 40)];
+        let (nodes, top, root) = build(&leaves);
+        let path = assemble_path(1, top, &nodes).unwrap();
+        assert!(!verify_inclusion(1, 999, &path, &root).unwrap());
+    }
+
+    #[test]
+    fn a_different_leafs_path_does_not_verify() {
+        let leaves = [(0u64, 10u64), (1, 20), (2, 30), (3, 40)];
+        let (nodes, top, root) = build(&leaves);
+        // Leaf 0's path, but claim it's leaf 2 — must not resolve to the root.
+        let path = assemble_path(0, top, &nodes).unwrap();
+        assert!(!verify_inclusion(2, 30, &path, &root).unwrap());
+    }
+
+    #[test]
+    fn missing_sibling_is_an_error_not_a_silent_false() {
+        let leaves = [(0u64, 10u64), (1, 20), (2, 30), (3, 40)];
+        let (mut nodes, top, _root) = build(&leaves);
+        nodes.retain(|n| !(n.level == 0 && n.idx == 1)); // drop leaf 0's level-0 sibling
+        assert!(assemble_path(0, top, &nodes).is_err());
+    }
+
+    #[test]
+    fn invalid_root_hex_is_rejected() {
+        let leaves = [(0u64, 10u64), (1, 20)];
+        let (nodes, top, _root) = build(&leaves);
+        let path = assemble_path(0, top, &nodes).unwrap();
+        assert!(verify_inclusion(0, 10, &path, "not-a-valid-hash").is_err());
+    }
 }

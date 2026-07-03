@@ -51,7 +51,15 @@ async fn index_custodian(
     let have = db::attestations::max_onchain_id(state.db(), custodian.id).await?;
     let start = have.map(|h| h + 1).unwrap_or(0);
 
-    for id in start..count {
+    // Cap how many attestations a single pass backfills. `count` comes from the
+    // tenant's own on-chain contract; without a bound, a tenant reporting a huge
+    // count would spawn that many serial CLI subprocesses and stall indexing for
+    // every other tenant. Progress persists across passes (via `max_onchain_id`),
+    // so a real backlog still drains, just over several ticks.
+    const MAX_PER_PASS: i64 = 500;
+    let end = count.min(start.saturating_add(MAX_PER_PASS));
+
+    for id in start..end {
         let att: Option<OnchainAttestation> = state
             .stellar()
             .attestation_by_id(&source, &custodian.contract_id, id)

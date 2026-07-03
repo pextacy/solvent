@@ -2,6 +2,7 @@
 //! reads (Soroban, via the `stellar` CLI). The contract stays the source of truth
 //! for attestations and inclusion results.
 
+pub mod control;
 pub mod horizon;
 pub mod soroban;
 
@@ -35,6 +36,12 @@ impl StellarClient {
     /// Live reserve read over `accounts` at the latest ledger sequence.
     pub async fn read_reserves(&self, accounts: &[String]) -> Result<ReserveRead> {
         horizon::read_reserves(&self.http, &self.cfg.horizon_url, accounts).await
+    }
+
+    /// The latest closed ledger sequence — used to bind a fresh reserve-control
+    /// challenge.
+    pub async fn latest_ledger_sequence(&self) -> Result<u32> {
+        horizon::latest_ledger_sequence(&self.http, &self.cfg.horizon_url).await
     }
 
     /// On-chain attestation count for a contract.

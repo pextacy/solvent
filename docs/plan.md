@@ -19,11 +19,17 @@ accounts. The proof is the load-bearing component.
   between the guest program and the contract's native Poseidon2 host function.
 - Curve operations: BN254 native host functions.
 - Reserve read: Stellar RPC / Horizon for live testnet balances.
-- Frontend: Next.js (App Router) + React. UI plus server-side route handlers that
-  call the contract via RPC and serve inclusion paths.
-- Database: Neon serverless Postgres — indexes on-chain attestation history and
-  stores the generated ledger and Merkle nodes for inclusion-path serving. Holds
-  only generated data and derivations of real artifacts.
+- Backend: Rust (Axum) service — the single integration point between the web app
+  and the chain. A multi-tenant REST API plus workers (attestation indexer, proof-
+  run orchestrator, reserve monitor, scheduler) that call the contract via RPC and
+  assemble inclusion paths.
+- Frontend: Next.js (App Router) + React. A thin frontend over the backend API:
+  a public dashboard and an operator/admin console; its route handlers proxy the
+  backend rather than touching the chain or database directly.
+- Database: Neon serverless Postgres — owned by the backend. Indexes on-chain
+  attestation history and stores the generated ledger and Merkle nodes for
+  inclusion-path serving. Holds only generated data and derivations of real
+  artifacts.
 
 RISC Zero is chosen over Circom for the first version because solvency is an
 aggregation over many accounts, which is natural to express as Rust in the zkVM

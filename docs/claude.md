@@ -23,14 +23,19 @@ proof to decoration is wrong.
   the receipt to the contract.
 - `contract/` — Soroban verifier contract. Verifies the receipt, stores the
   attestation, and exposes the read and inclusion-check functions.
-- `web/` — Next.js (App Router) / React app for the attestation view and the
-  customer inclusion check. Includes server-side route handlers that read the
-  contract via RPC and assemble inclusion paths.
+- `backend/` — Rust (Axum) service: the single integration point between the web
+  app and the chain. A multi-tenant REST API plus background workers (attestation
+  indexer, RISC Zero proof-run orchestrator, reserve monitor, cron scheduler). It
+  owns Neon, runs the contract reads, assembles inclusion paths, and performs the
+  live reserve reads.
+- `web/` — Next.js (App Router) / React app. A thin frontend over the backend
+  API: a public dashboard (attestation view + inclusion check) and an
+  operator/admin console. It holds no database or contract access of its own.
 - `crypto/` — Pinned Poseidon2-over-BN254 parameters and the build-blocking test
   vector. Single source of truth shared by the guest and the contract.
 - `ledger/` — Customer ledger generator and the reserve account list.
 
-The web app is backed by **Neon** (serverless Postgres): it indexes on-chain
+The backend is backed by **Neon** (serverless Postgres): it indexes on-chain
 attestation history and stores the generated ledger and Merkle nodes used to
 serve inclusion paths. Neon holds only generated data and derivations of real
 artifacts; the contract is the source of truth.
@@ -41,7 +46,11 @@ artifacts; the contract is the source of truth.
 - RISC Zero zkVM for proving, verified on-chain through the RISC Zero Stellar
   verifier.
 - Soroban SDK for the contract, compiled to Wasm.
-- Stellar testnet for all on-chain operations.
+- Stellar testnet is the reference network: the live deployment, every
+  `scripts/phase*/` flow, and all documented addresses are testnet. `scripts/mainnet/`
+  provides the equivalent deploy/attest tooling for an opt-in Public-network
+  deployment (separate, gitignored credentials in `deployments.mainnet.env`); it
+  changes no defaults and is not part of the demo path.
 - Poseidon2 over the BN254 scalar field for the commitment hash.
 - Next.js (App Router) + React for the web app.
 - Neon (serverless Postgres) for the attestation index, the generated ledger, and

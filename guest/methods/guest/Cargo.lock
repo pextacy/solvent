@@ -1604,6 +1604,7 @@ dependencies = [
  "ark-bn254 0.4.0",
  "ark-ff 0.4.2",
  "serde",
+ "sha2",
  "zkhash",
 ]
 

@@ -1,0 +1,24 @@
+# cargo-audit configuration for the Solvent backend.
+#
+# Discovered automatically when `cargo audit` runs from the backend/ crate root
+# (see the `security-audit` CI job, which sets working-directory: backend).
+#
+# The ignores below are NOT a blanket silence — each is a transitive advisory that
+# is either not reachable in our build graph or has no available fix, with the
+# reason recorded so the decision is auditable and revisited when a fix lands.
+
+[advisories]
+ignore = [
+    # rsa 0.9.10 — RUSTSEC-2023-0071 (Marvin timing side-channel, medium).
+    # NOT reachable: `cargo tree -i rsa --target all` is empty, so `rsa` is a stale
+    # Cargo.lock entry not compiled into the backend for any target. The backend
+    # performs no RSA private-key operations (Postgres/Horizon/Stellar use TLS via
+    # rustls/native-tls, not this crate). No fixed upgrade exists upstream. Re-check
+    # and drop this ignore if `rsa` ever enters the real dependency graph.
+    "RUSTSEC-2023-0071",
+]
+
+# `unmaintained` advisories (derivative, paste — both compile-time proc-macros
+# pulled transitively by the ark-* / soroban crypto stack) are reported as warnings
+# and do not fail the audit. They are tracked, not silenced: when the upstream
+# crypto crates move off them, they disappear on their own.

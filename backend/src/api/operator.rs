@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 use crate::api::custodian_or_404;
 use crate::api::dto::{
-    AddReserveAccountRequest, CreateLedgerRequest, SetScheduleRequest,
+    AddReserveAccountRequest, CreateLedgerRequest, SetScheduleRequest, SubmitControlProofRequest,
 };
 use crate::auth::api_key::SCOPE_OPERATOR;
 use crate::auth::Principal;
@@ -36,13 +36,9 @@ pub async fn add_reserve_account(
     let custodian = custodian_or_404(&state, &slug).await?;
     principal.require_custodian_scope(custodian.id, SCOPE_OPERATOR)?;
     req.validate()?;
-    let row = db::reserves::add_account(
-        state.db(),
-        custodian.id,
-        &req.account,
-        req.label.as_deref(),
-    )
-    .await?;
+    let row =
+        db::reserves::add_account(state.db(), custodian.id, &req.account, req.label.as_deref())
+            .await?;
     Ok(Json(row))
 }
 
@@ -54,7 +50,9 @@ pub async fn list_reserve_accounts(
 ) -> AppResult<Json<Vec<ReserveAccount>>> {
     let custodian = custodian_or_404(&state, &slug).await?;
     principal.require_custodian_scope(custodian.id, SCOPE_OPERATOR)?;
-    Ok(Json(db::reserves::list_accounts(state.db(), custodian.id).await?))
+    Ok(Json(
+        db::reserves::list_accounts(state.db(), custodian.id).await?,
+    ))
 }
 
 /// `DELETE /v1/custodians/:slug/reserve-accounts/:account`
@@ -70,6 +68,73 @@ pub async fn remove_reserve_account(
         return Err(AppError::NotFound("reserve account".into()));
     }
     Ok(Json(json!({ "removed": account })))
+}
+
+/// `GET /v1/custodians/:slug/reserve-accounts/:account/control-challenge`
+///
+/// Returns the exact message the operator must sign with the reserve account's
+/// key to prove control, bound to the current latest ledger sequence so the proof
+/// is fresh. The operator signs this string and POSTs the signature back.
+pub async fn control_challenge(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path((slug, account)): Path<(String, String)>,
+) -> AppResult<Json<Value>> {
+    let custodian = custodian_or_404(&state, &slug).await?;
+    principal.require_custodian_scope(custodian.id, SCOPE_OPERATOR)?;
+    let sequence = state
+        .stellar()
+        .latest_ledger_sequence()
+        .await
+        .map_err(|e| AppError::Upstream(e.to_string()))?;
+    let challenge = crate::stellar::control::control_challenge(&custodian.slug, &account, sequence);
+    Ok(Json(json!({
+        "account": account,
+        "sequence": sequence,
+        "challenge": challenge,
+        "instructions": "Sign this exact UTF-8 string with the reserve account's \
+                         secret key (ed25519) and POST { sequence, signature } (hex) to \
+                         the control endpoint.",
+    })))
+}
+
+/// `POST /v1/custodians/:slug/reserve-accounts/:account/control`
+///
+/// Accept a reserve-control proof: an ed25519 signature, by the account's key,
+/// over the control challenge for the given sequence. Verifies the signature and
+/// records it. This proves the custodian controls the account's signing key — not
+/// merely that the address holds a balance.
+pub async fn submit_control_proof(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path((slug, account)): Path<(String, String)>,
+    Json(req): Json<SubmitControlProofRequest>,
+) -> AppResult<Json<ReserveAccount>> {
+    let custodian = custodian_or_404(&state, &slug).await?;
+    principal.require_custodian_scope(custodian.id, SCOPE_OPERATOR)?;
+
+    let ok = crate::stellar::control::verify_reserve_control(
+        &custodian.slug,
+        &account,
+        req.sequence,
+        &req.signature,
+    )
+    .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    if !ok {
+        return Err(AppError::BadRequest(
+            "reserve-control signature did not verify against the account key".into(),
+        ));
+    }
+    let row = db::reserves::set_control_proof(
+        state.db(),
+        custodian.id,
+        &account,
+        req.sequence as i64,
+        &req.signature,
+    )
+    .await?
+    .ok_or_else(|| AppError::NotFound("reserve account".into()))?;
+    Ok(Json(row))
 }
 
 /// `POST /v1/custodians/:slug/reserves/snapshot` — force a live reserve read now.
@@ -96,14 +161,21 @@ pub async fn snapshot_reserves(
         .iter()
         .map(|(a, s)| json!({ "account": a, "stroops": s }))
         .collect::<Vec<_>>());
+    let per_asset = json!(read
+        .per_asset
+        .iter()
+        .map(|(asset, amount)| json!({ "asset": asset, "amount": amount.to_string() }))
+        .collect::<Vec<_>>());
 
     let snap = db::reserves::insert_snapshot(
         state.db(),
         custodian.id,
         db::reserves::NewSnapshot {
             sequence: read.sequence as i64,
-            total_stroops: read.total_stroops as i64,
+            total_stroops: i64::try_from(read.total_stroops)
+                .map_err(|_| AppError::Upstream("reserve total exceeds i64".into()))?,
             per_account,
+            per_asset,
         },
     )
     .await?;
@@ -133,7 +205,8 @@ pub async fn create_ledger(
         })
         .collect();
 
-    let ledger = db::ledgers::create_with_entries(state.db(), custodian.id, &req.label, &entries).await?;
+    let ledger =
+        db::ledgers::create_with_entries(state.db(), custodian.id, &req.label, &entries).await?;
     let ledger = if req.commit {
         db::ledgers::commit(state.db(), ledger.id).await?
     } else {
@@ -150,7 +223,9 @@ pub async fn list_ledgers(
 ) -> AppResult<Json<Vec<Ledger>>> {
     let custodian = custodian_or_404(&state, &slug).await?;
     principal.require_custodian_scope(custodian.id, SCOPE_OPERATOR)?;
-    Ok(Json(db::ledgers::list_for_custodian(state.db(), custodian.id).await?))
+    Ok(Json(
+        db::ledgers::list_for_custodian(state.db(), custodian.id).await?,
+    ))
 }
 
 /// `POST /v1/custodians/:slug/ledgers/:ledger_id/commit`
@@ -211,7 +286,9 @@ pub async fn list_proof_runs(
     let custodian = custodian_or_404(&state, &slug).await?;
     principal.require_custodian_scope(custodian.id, SCOPE_OPERATOR)?;
     let limit = q.limit.unwrap_or(25).clamp(1, 100);
-    Ok(Json(db::proof_runs::list_for_custodian(state.db(), custodian.id, limit).await?))
+    Ok(Json(
+        db::proof_runs::list_for_custodian(state.db(), custodian.id, limit).await?,
+    ))
 }
 
 /// `GET /v1/custodians/:slug/proof-runs/:run_id`
@@ -257,7 +334,9 @@ pub async fn set_schedule(
             .map(|l| l.custodian_id == custodian.id)
             .unwrap_or(false);
         if !ok {
-            return Err(AppError::BadRequest("ledger_id does not belong to this custodian".into()));
+            return Err(AppError::BadRequest(
+                "ledger_id does not belong to this custodian".into(),
+            ));
         }
     }
 
@@ -281,7 +360,9 @@ pub async fn get_schedule(
 ) -> AppResult<Json<Option<Schedule>>> {
     let custodian = custodian_or_404(&state, &slug).await?;
     principal.require_custodian_scope(custodian.id, SCOPE_OPERATOR)?;
-    Ok(Json(db::schedules::find_for_custodian(state.db(), custodian.id).await?))
+    Ok(Json(
+        db::schedules::find_for_custodian(state.db(), custodian.id).await?,
+    ))
 }
 
 // ------------------------------------- pause ---------------------------------

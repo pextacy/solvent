@@ -35,11 +35,25 @@ export const viewport: Viewport = {
 
 const REPO_URL = 'https://github.com/pextacy/solvent';
 
-const NAV = [
-  { href: '#overview', label: 'Dashboard' },
-  { href: '#inclusion', label: 'Verify Inclusion' },
-  { href: '#history', label: 'History' },
-  { href: REPO_URL, label: 'Documentation', external: true },
+// The six inner pages collapse into two labelled dropdowns of three, so the bar
+// stays a short, left-aligned row: Overview · Transparency ▾ · Developers ▾ · Docs.
+const NAV_GROUPS = [
+  {
+    label: 'Transparency',
+    items: [
+      { href: '/attestations', label: 'Attestations' },
+      { href: '/reserves', label: 'Reserves' },
+      { href: '/verify', label: 'Verify' },
+    ],
+  },
+  {
+    label: 'Developers',
+    items: [
+      { href: '/integrate', label: 'Integrate' },
+      { href: '/issuer', label: 'Issuer gate' },
+      { href: '/operator', label: 'Operator' },
+    ],
+  },
 ];
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
@@ -48,26 +62,32 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
       <body>
         <nav className="topnav">
           <div className="topnav-left">
-            <a className="brand" href="#overview">
+            <a className="brand" href="/#overview">
               <span className="brand-mark" aria-hidden />
               Solvent
             </a>
             <div className="topnav-links">
-              {NAV.map((item, i) => (
-                <a
-                  key={`${item.label}-${i}`}
-                  href={item.href}
-                  {...(item.external ? { target: '_blank', rel: 'noreferrer' } : {})}
-                >
-                  {item.label}
-                </a>
+              <a href="/">Overview</a>
+              {NAV_GROUPS.map((group) => (
+                <div className="nav-group" key={group.label}>
+                  <button type="button" className="nav-group-label">
+                    {group.label}
+                    <span className="nav-caret" aria-hidden>
+                      ▾
+                    </span>
+                  </button>
+                  <div className="nav-menu">
+                    {group.items.map((item) => (
+                      <a key={item.href} href={item.href}>
+                        {item.label}
+                      </a>
+                    ))}
+                  </div>
+                </div>
               ))}
+              <a href="/docs">Docs</a>
             </div>
           </div>
-          <span className="net-pill">
-            <span className="net-dot" aria-hidden />
-            Stellar Testnet
-          </span>
         </nav>
 
         <main>{children}</main>

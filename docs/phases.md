@@ -19,8 +19,9 @@ phase is allowed to reduce it to decoration.**
 | Guest program | `guest/` | Rust on RISC Zero zkVM | Builds the Poseidon2 Merkle-sum tree, enforces constraints, proves `R >= L`, commits public outputs |
 | Host driver | `host/` | Rust (native) | Assembles inputs, reads live reserve balances, runs the prover, submits the receipt |
 | Verifier contract | `contract/` | Rust → Wasm (Soroban SDK) | Verifies the receipt, stores the attestation, answers read + inclusion queries |
-| Web app | `web/` | Next.js (React) | Attestation view + inclusion check UI; Next.js route handlers read the chain and serve inclusion paths |
-| Database | Neon (Postgres) | Serverless Postgres | Indexes on-chain attestation history; stores the generated ledger and Merkle nodes used to serve inclusion paths |
+| Backend service | `backend/` | Rust (Axum) | Multi-tenant REST API + workers (indexer, proof-run orchestrator, reserve monitor, scheduler). Owns Neon, runs contract reads and inclusion-path assembly. The single integration point between `web/` and the chain |
+| Web app | `web/` | Next.js (React) | Thin frontend over the backend API: public dashboard (attestation view + reserves + inclusion check) and operator/admin console. Holds no DB or contract credentials |
+| Database | Neon (Postgres) | Serverless Postgres | Owned by `backend/`. Indexes on-chain attestation history; stores the generated ledger and Merkle nodes used to serve inclusion paths |
 | Ledger tooling | `ledger/` | Rust / script | Generates the customer ledger, holds the reserve account list |
 
 **Data source:** Stellar testnet — holds the real reserve accounts and the
@@ -149,8 +150,11 @@ of Solvent.
    never be removed or weakened.
 4. **Consistent sums.** Each internal node's sum equals the sum of its children,
    up to the root, so `L` is the true sum of committed balances.
-5. **Coverage proof.** Accepts an authenticated reserve total `R` and proves
-   `R >= L`.
+5. **Coverage proof.** Accepts a host-supplied reserve total `R` and proves
+   `R >= L`. The proof binds `R` into the statement but does not prove that `R`
+   equals real on-chain reserves — the zkVM cannot read Stellar, so `R` is
+   host-attested and audited by re-reading at the committed sequence (see
+   Phase 4).
 6. **Public output commitment.** Emits: commitment root, solvency result,
    attestation timestamp, and the reserve ledger sequence. `L` and `R` are
    **private by default**, exposable individually only by configuration.
@@ -160,7 +164,7 @@ of Solvent.
 
 ### Inputs
 - Customer ledger (identifier, balance) rows.
-- Authenticated reserve total `R` and the reserve ledger sequence.
+- Host-supplied reserve total `R` and the reserve ledger sequence.
 
 ### Outputs
 - A receipt plus public outputs (root, result, timestamp, reserve sequence).
@@ -274,24 +278,29 @@ attestation that a read function returns.
 
 ## Phase 4 — Reserve binding to live Stellar balances
 
-**Goal.** The reserve figure `R` is bound to real testnet account balances read
-at a fixed ledger sequence — never an asserted number.
+**Goal.** The reserve figure `R` is a **host-attested** input drawn from real
+testnet account balances read at a fixed ledger sequence, made publicly auditable
+by committing that sequence — not a cryptographically verified number. (The zkVM
+cannot read Stellar, so `R` cannot be proven in-circuit here; see "Scope and
+honest framing" below.)
 
 ### Backend (`host/`)
 - Read live balances of the fixed reserve account set from Stellar RPC / Horizon
   at a fixed ledger sequence.
-- Pass these balances and the sequence into the guest as **authenticated
-  inputs**.
+- Pass these balances and the sequence into the guest. The guest treats `R` as a
+  given input and proves `R >= L`; it does not (and cannot) verify that `R`
+  matches on-chain reserves.
 - Carry the reserve ledger sequence through to the attestation so the read is
-  reproducible.
+  reproducible by a third party.
 
 ### Ledger tooling (`ledger/`)
 - Maintain the reserve account list: real Stellar testnet account identifiers
   whose balances form the reserve total.
 
 ### Guest program
-- Computes `R` from the passed-in authenticated reserve balances (already
-  supported from Phase 2), now fed from live reads rather than fixtures.
+- Computes `R` from the passed-in reserve balances (already supported from
+  Phase 2), now fed from live host reads rather than fixtures. The guest takes
+  these balances as trusted inputs; it has no way to check them against Stellar.
 
 ### Inputs
 - Reserve account list, live reserve balances, fixed ledger sequence.
@@ -304,13 +313,30 @@ at a fixed ledger sequence — never an asserted number.
   reserve figure bound to live testnet balances at a recorded sequence.
   (Milestone M3 complete.)
 
+### Scope and honest framing
+The proof does **not** establish that `R` equals the real on-chain reserves. The
+zkVM cannot read Stellar, so `R` is a value the host feeds the guest; the ZK
+statement only shows `R >= L` for that committed `R`. Trust in `R` therefore
+rests on the host/prover plus a reproducible audit — re-reading the same reserve
+accounts at the committed sequence — not on the proof itself. Proving `R` against
+authenticated on-chain state *inside* the circuit (full in-circuit reserve
+binding) is a known limitation and documented future work (see Phase 6 follow-ups
+and `docs/docs.md` §10). Separately, the proof does not establish customer-set
+completeness (no omitted or duplicated accounts); that is asserted by whoever
+builds the ledger.
+
 ### Risks
 - **Reserve read instability.** Mitigation: bind balances at a fixed ledger
   sequence and record that sequence with the attestation.
-- **Asserted reserves.** Hard rule: never accept an asserted reserve figure.
+- **Mis-attested reserves.** `R` is host-attested, not proven in-circuit, so a
+  dishonest host could commit an `R` that does not match the chain. Mitigation
+  (not prevention): the committed sequence makes the figure reproducibly
+  auditable, so a mismatch is publicly detectable. Full prevention needs
+  in-circuit reserve binding (future work).
 
 ### Status — done on testnet (2026-06-22)
-The reserve side is real and bound to live balances; never asserted.
+The reserve read is real and bound to live balances at a recorded sequence; the
+figure `R` is host-attested and publicly re-checkable, not proven in-circuit.
 
 - **Reserve accounts:** 3 real Stellar testnet accounts created + friendbot-
   funded, listed in `ledger/reserves.txt`
@@ -324,10 +350,12 @@ The reserve side is real and bound to live balances; never asserted.
   a reserve account was modified after the recorded sequence.
 - **Bound into the proof:** `solvent exec --ledger … --reserves
   ledger/reserves.txt` feeds the live `R` and the ledger sequence into the guest
-  as authenticated inputs; the guest commits `reserve_sequence` in the journal,
-  so the attestation carries it and anyone can re-read the same accounts at that
+  as inputs; the guest commits `reserve_sequence` in the journal, so the
+  attestation carries it and anyone can re-read the same accounts at that
   sequence. The host root matches the guest's committed root; `R >= L` holds with
-  the live `R`.
+  the live `R`. Note this binds `R` *into* the statement and makes it auditable —
+  it does not prove `R` matches on-chain reserves (the guest cannot read
+  Stellar); that re-read is the auditor's job, per "Scope and honest framing".
 - **Reproduce** the live read + binding (no heavy proof) with
   `scripts/phase4/run_phase4.sh`.
 - **Deferred to the final test pass:** producing the real Groth16 receipt over
@@ -416,11 +444,15 @@ line with the project-wide decision to defer the real-proof runs.
 - **Host** (`host/`): `solvent export --ledger <csv>` builds the tree and emits an
   idempotent SQL seed (`ledger_entries` + `merkle_nodes`) for Neon, and prints the
   root the operator must match against the on-chain attestation.
-- **Frontend** (`web/`): a Next.js (App Router) app. `/api/attestation` reads
-  `latest()` from the contract via Soroban RPC (and mirrors it into Neon for
-  history); `/api/inclusion` assembles the path from Neon's stored nodes and calls
-  `check_inclusion` on-chain. Two surfaces with real loading / empty / error
-  states, solid colors only, no mock data. Neon schema in `web/db/schema.sql`.
+- **Backend + Frontend** (`backend/` + `web/`): the architecture settled on a
+  dedicated Rust (Axum) backend service as the single integration point, with the
+  Next.js app a thin frontend over it. The backend reads `latest()` from the
+  contract, mirrors attestations into Neon, assembles inclusion paths from Neon's
+  stored Merkle nodes, and calls `check_inclusion` on-chain; the web app's
+  `/api/attestation` and `/api/inclusion` route handlers proxy the backend, and an
+  operator/admin console (`/operator`) drives the management endpoints. Real
+  loading / empty / error states, solid colors only, no mock data. The Neon schema
+  lives in `backend/migrations/`.
 
 **Scale to 10k.** The generator already takes `--count`:
 `cargo run --release -- --count 10000 --seed 1 > ledger/data/ledger10k.csv`, then
@@ -449,10 +481,16 @@ honestly, and submit.
   the reserve binding.
 
 ### Documentation
-- Finalize the README. It must state exactly which inputs are **real** (reserve
-  balances, contract, proofs, inclusion checks) and which are **generated** (the
-  customer ledger), and describe the ledger generation method. Do not present
-  generated data as real customer data.
+- Finalize the README. It must state exactly which inputs are **real** (the
+  reserve accounts and their live balances, the contract, the proofs, the
+  inclusion checks) and which are **generated** (the customer ledger), and
+  describe the ledger generation method. Do not present generated data as real
+  customer data.
+- State the reserve guarantee precisely: `R` is a **host-attested** input,
+  publicly auditable by re-reading the reserve accounts at the committed ledger
+  sequence, and is **not** proven in-circuit. Do not claim `R` is cryptographically
+  verified or "never asserted". Note in-circuit reserve binding and customer-set
+  completeness as documented limitations / future work.
 
 ### Recording
 - A two-to-three minute walkthrough showing the full flow end to end.
@@ -538,8 +576,11 @@ customer + path ─────────────────────�
   building any tree. A mismatch is a build-blocking failure.
 - Leaf balances are range-checked non-negative **inside the guest**. Never
   removed or weakened.
-- The reserve total is bound to **live** Stellar balances read at a fixed ledger
-  sequence. Never an asserted figure.
+- The reserve total `R` is drawn from a **live** Stellar balance read at a fixed
+  ledger sequence and that sequence is committed, so `R` is reproducibly
+  auditable. `R` is host-attested, not proven in-circuit — do not present it as a
+  cryptographically verified figure. Full in-circuit reserve binding is future
+  work.
 
 ### Public vs. private
 - **Public:** commitment root, solvency result, timestamp, reserve ledger
@@ -555,13 +596,22 @@ customer + path ─────────────────────�
 
 ### Honesty
 - The customer ledger is generated and the README says so, with the method.
-- The reserve side, contract, proofs, and inclusion checks are real. Keep that
-  distinction accurate everywhere.
+- The reserve accounts (and their live balances), the contract, the proofs, and
+  the inclusion checks are real. Keep that distinction accurate everywhere.
+- The reserve *figure* `R` is host-attested and publicly auditable, not proven
+  in-circuit. Do not describe it as cryptographically verified, "never asserted",
+  or trustless. In-circuit reserve binding and customer-set completeness are
+  documented limitations.
 
 ---
 
 ## Out-of-scope follow-ups (post-submission)
 
+- **In-circuit reserve binding** — bind `R` to authenticated on-chain state inside
+  the proof, instead of accepting a host-attested total. The headline follow-up.
 - **Recursive proofs** to scale beyond a single proving run.
 - A **Circom + Groth16** prover variant for cheaper on-chain verification.
 - **Scheduled, automated re-attestation** with browsable historical attestations.
+
+These are sequenced into a code-grounded plan — exact files, effort, risk, and
+exit criteria per item — in [`docs/roadmap.md`](roadmap.md).

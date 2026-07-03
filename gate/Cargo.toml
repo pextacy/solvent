@@ -1,0 +1,27 @@
+[package]
+name = "solvent-gate"
+version = "0.0.0"
+edition = "2021"
+description = "Example issuer gate: a Soroban contract that only mints while Solvent's on-chain solvency attestation is current and solvent. Puts the proof on the critical path of issuance."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Minimal Soroban contract — no Poseidon2 / ark-bn254 here, so no `alloc` feature
+# is needed (unlike the verifier contract). The gate only reads the Solvent
+# contract's `latest()` attestation over a cross-contract call.
+soroban-sdk = { version = "26" }
+
+[dev-dependencies]
+soroban-sdk = { version = "26", features = ["testutils"] }
+
+[profile.release]
+opt-level = "z"
+overflow-checks = true
+debug = 0
+strip = "symbols"
+debug-assertions = false
+panic = "abort"
+codegen-units = 1
+lto = true

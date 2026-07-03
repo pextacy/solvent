@@ -40,11 +40,11 @@
 //! guest's — so `check_inclusion` recomputes the guest's exact tree. The shared
 //! `solvent_crypto::test_vector()` is the build-blocking guard for that.
 
+use solvent_crypto::InclusionVerifier;
 use soroban_sdk::{
     contract, contractclient, contracterror, contractevent, contractimpl, contracttype,
     panic_with_error, Address, Bytes, BytesN, Env, Vec,
 };
-use solvent_crypto::InclusionVerifier;
 
 /// Cross-contract client for the RISC Zero Stellar verifier (Nethermind router /
 /// Groth16 verifier). `verify` returns unit on success and traps on a failed
@@ -159,6 +159,9 @@ pub enum DataKey {
     Count,
     /// An attestation by id.
     Att(u32),
+    /// Marker that a given public-output journal digest has already been
+    /// submitted, keyed by that 32-byte digest. Used to reject replays.
+    Seen(BytesN<32>),
 }
 
 #[contracterror]
@@ -172,6 +175,13 @@ pub enum Error {
     NotInitialized = 2,
     /// `submit` was called while the contract is paused.
     Paused = 3,
+    /// The attestation counter would overflow `u32` — unreachable in practice,
+    /// but handled explicitly rather than relying on the build's overflow checks.
+    CounterOverflow = 4,
+    /// This exact proof (same public-output journal) was already submitted.
+    /// Rejected so a public, already-verified seal cannot be **replayed** to mint
+    /// a duplicate attestation or reset `latest()` to stale data.
+    DuplicateAttestation = 5,
 }
 
 /// Canonical journal length: `root(32) || solvent(1) || timestamp(8 BE) ||
@@ -238,6 +248,17 @@ impl SolventContract {
         let verifier = Self::verifier(env.clone());
         let image_id = Self::image_id(env.clone());
         let journal_digest = env.crypto().sha256(&public_outputs).to_bytes();
+
+        // Replay guard: a verified seal + its public outputs are public, so without
+        // this anyone could re-submit a months-old valid proof to mint a duplicate
+        // attestation and reset `latest()` to stale data. The journal digest
+        // uniquely identifies the proven statement; reject one we have already
+        // stored. Checked before the (gas-costly) verifier cross-call.
+        let seen_key = DataKey::Seen(journal_digest.clone());
+        if env.storage().persistent().has(&seen_key) {
+            panic_with_error!(&env, Error::DuplicateAttestation);
+        }
+
         VerifierClient::new(&env, &verifier).verify(&seal, &image_id, &journal_digest);
 
         let attestation = parse_outputs(&env, &public_outputs, prover);
@@ -247,7 +268,11 @@ impl SolventContract {
             .instance()
             .get(&DataKey::Count)
             .unwrap_or(0u32);
-        env.storage().instance().set(&DataKey::Count, &(id + 1));
+        let next = match id.checked_add(1) {
+            Some(n) => n,
+            None => panic_with_error!(&env, Error::CounterOverflow),
+        };
+        env.storage().instance().set(&DataKey::Count, &next);
         env.storage().instance().set(&DataKey::Latest, &attestation);
         env.storage()
             .persistent()
@@ -255,6 +280,11 @@ impl SolventContract {
         env.storage()
             .persistent()
             .extend_ttl(&DataKey::Att(id), TTL_THRESHOLD, TTL_EXTEND);
+        // Record this journal digest so the exact proof cannot be replayed.
+        env.storage().persistent().set(&seen_key, &true);
+        env.storage()
+            .persistent()
+            .extend_ttl(&seen_key, TTL_THRESHOLD, TTL_EXTEND);
         env.storage()
             .instance()
             .extend_ttl(TTL_THRESHOLD, TTL_EXTEND);
@@ -280,8 +310,19 @@ impl SolventContract {
     }
 
     /// Returns the attestation with the given id, if it exists.
+    ///
+    /// Reading an existing historical attestation also bumps its TTL, so records
+    /// that are actively read do not silently archive after the ~31-day persistent
+    /// TTL — historical inclusion proofs keep working as long as they are used.
     pub fn attestation(env: Env, id: u32) -> Option<Attestation> {
-        env.storage().persistent().get(&DataKey::Att(id))
+        let key = DataKey::Att(id);
+        let att: Option<Attestation> = env.storage().persistent().get(&key);
+        if att.is_some() {
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND);
+        }
+        att
     }
 
     /// Number of attestations written (the id the next `submit` will return).
@@ -371,7 +412,9 @@ impl SolventContract {
     pub fn set_verifier(env: Env, verifier: Address) {
         Self::require_admin(&env);
         env.storage().instance().set(&DataKey::Verifier, &verifier);
-        env.storage().instance().extend_ttl(TTL_THRESHOLD, TTL_EXTEND);
+        env.storage()
+            .instance()
+            .extend_ttl(TTL_THRESHOLD, TTL_EXTEND);
         VerifierRotated { verifier }.publish(&env);
     }
 
@@ -380,7 +423,9 @@ impl SolventContract {
     pub fn set_image_id(env: Env, image_id: BytesN<32>) {
         Self::require_admin(&env);
         env.storage().instance().set(&DataKey::ImageId, &image_id);
-        env.storage().instance().extend_ttl(TTL_THRESHOLD, TTL_EXTEND);
+        env.storage()
+            .instance()
+            .extend_ttl(TTL_THRESHOLD, TTL_EXTEND);
         ImageIdRotated { image_id }.publish(&env);
     }
 
@@ -391,7 +436,9 @@ impl SolventContract {
         Self::require_admin(&env);
         new_admin.require_auth();
         env.storage().instance().set(&DataKey::Admin, &new_admin);
-        env.storage().instance().extend_ttl(TTL_THRESHOLD, TTL_EXTEND);
+        env.storage()
+            .instance()
+            .extend_ttl(TTL_THRESHOLD, TTL_EXTEND);
         AdminTransferred { admin: new_admin }.publish(&env);
     }
 
@@ -399,7 +446,9 @@ impl SolventContract {
     pub fn pause(env: Env) {
         Self::require_admin(&env);
         env.storage().instance().set(&DataKey::Paused, &true);
-        env.storage().instance().extend_ttl(TTL_THRESHOLD, TTL_EXTEND);
+        env.storage()
+            .instance()
+            .extend_ttl(TTL_THRESHOLD, TTL_EXTEND);
         PauseSet { paused: true }.publish(&env);
     }
 
@@ -407,7 +456,9 @@ impl SolventContract {
     pub fn unpause(env: Env) {
         Self::require_admin(&env);
         env.storage().instance().set(&DataKey::Paused, &false);
-        env.storage().instance().extend_ttl(TTL_THRESHOLD, TTL_EXTEND);
+        env.storage()
+            .instance()
+            .extend_ttl(TTL_THRESHOLD, TTL_EXTEND);
         PauseSet { paused: false }.publish(&env);
     }
 
@@ -416,26 +467,6 @@ impl SolventContract {
     pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) {
         Self::require_admin(&env);
         env.deployer().update_current_contract_wasm(new_wasm_hash);
-    }
-
-    // ----------------------- raw Phase 1 integration -----------------------
-
-    /// Phase 1: hand a RISC Zero receipt to a verifier and check the result
-    /// on-chain via a cross-contract call. Returns normally iff the verifier
-    /// accepts the proof; traps if the proof is invalid. `journal` is the
-    /// SHA-256 digest of the guest's journal (public outputs).
-    ///
-    /// Unlike `submit`, this takes the verifier and image id explicitly — it is
-    /// the minimal, unpinned receipt-to-contract integration check from Phase 1
-    /// and does not store anything. `submit` supersedes it for real attestations.
-    pub fn verify_receipt(
-        env: Env,
-        verifier: Address,
-        seal: Bytes,
-        image_id: BytesN<32>,
-        journal: BytesN<32>,
-    ) {
-        VerifierClient::new(&env, &verifier).verify(&seal, &image_id, &journal);
     }
 
     // ------------------------------- helpers -------------------------------

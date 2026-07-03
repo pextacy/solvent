@@ -30,18 +30,31 @@ pub async fn run_once(state: &AppState) {
 async fn fire(state: &AppState, schedule: &crate::domain::models::Schedule) -> anyhow::Result<()> {
     let now = Utc::now();
 
-    // Compute the next fire time first; advance the schedule regardless of whether
-    // we enqueue, so a transient skip does not wedge it.
+    // Compute the next fire time first; the schedule is advanced as part of the
+    // claim below, so a transient skip (paused, no ledger) does not wedge it.
     let next = next_fire_opt(&schedule.cron, now);
 
-    let Some(custodian) = db::custodians::find_by_id(state.db(), schedule.custodian_id).await? else {
-        db::schedules::mark_fired(state.db(), schedule.id, now, next).await?;
+    // `due()` only returns rows with a non-null next_run_at; treat a null here as
+    // already handled by another instance.
+    let Some(expected) = schedule.next_run_at else {
+        return Ok(());
+    };
+
+    // Atomically claim this fire. With multiple scheduler instances running, every
+    // instance sees the same due set but exactly one wins this compare-and-swap;
+    // the losers return early and never enqueue, so the schedule fires once.
+    if !db::schedules::claim_due(state.db(), schedule.id, expected, now, next).await? {
+        return Ok(());
+    }
+
+    // From here on this instance owns the fire (the schedule is already advanced).
+    let Some(custodian) = db::custodians::find_by_id(state.db(), schedule.custodian_id).await?
+    else {
         return Ok(());
     };
 
     if custodian.paused {
         tracing::info!(custodian = %custodian.slug, "scheduler: custodian paused, skipping");
-        db::schedules::mark_fired(state.db(), schedule.id, now, next).await?;
         return Ok(());
     }
 
@@ -55,7 +68,8 @@ async fn fire(state: &AppState, schedule: &crate::domain::models::Schedule) -> a
 
     match ledger {
         Some(ledger) => {
-            let run = db::proof_runs::enqueue(state.db(), custodian.id, ledger.id, "scheduled").await?;
+            let run =
+                db::proof_runs::enqueue(state.db(), custodian.id, ledger.id, "scheduled").await?;
             tracing::info!(custodian = %custodian.slug, run = %run.id, "scheduler: enqueued proof run");
         }
         None => {
@@ -63,6 +77,5 @@ async fn fire(state: &AppState, schedule: &crate::domain::models::Schedule) -> a
         }
     }
 
-    db::schedules::mark_fired(state.db(), schedule.id, now, next).await?;
     Ok(())
 }

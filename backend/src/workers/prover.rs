@@ -16,14 +16,37 @@ use crate::db;
 use crate::domain::models::ProofRun;
 use crate::state::AppState;
 
-/// Claim and execute one queued run, if any. Returns true if a run was processed.
-pub async fn run_once(state: &AppState) -> bool {
+/// Cap on a single captured stdout/stderr chunk stored in `proof_runs.logs`, so a
+/// runaway/verbose host process cannot bloat memory or the row without bound.
+const MAX_LOG_CHUNK: usize = 64 * 1024;
+
+/// Outcome of one prover poll, used by the worker loop to pace itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunOutcome {
+    /// No queued run (or the claim itself failed) — idle.
+    Idle,
+    /// A run was claimed and completed successfully.
+    Succeeded,
+    /// A run was claimed but failed (or the claim query errored). The loop backs
+    /// off so a persistently-failing run cannot hot-loop.
+    Failed,
+}
+
+/// Reset proof runs orphaned in `running` past `timeout_secs` to `failed`.
+/// Returns how many were reaped. Thin wrapper over the DB helper.
+pub async fn reap_orphans(state: &AppState, timeout_secs: i64) -> anyhow::Result<u64> {
+    Ok(db::proof_runs::reap_stuck_running(state.db(), timeout_secs).await?)
+}
+
+/// Claim and execute one queued run, if any, reporting the outcome.
+pub async fn run_once(state: &AppState) -> RunOutcome {
     let run = match db::proof_runs::claim_next(state.db()).await {
         Ok(Some(r)) => r,
-        Ok(None) => return false,
+        Ok(None) => return RunOutcome::Idle,
         Err(e) => {
             tracing::error!(error = %e, "prover: failed to claim run");
-            return false;
+            // A DB error here should back off, not spin.
+            return RunOutcome::Failed;
         }
     };
 
@@ -32,8 +55,10 @@ pub async fn run_once(state: &AppState) -> bool {
         let msg = e.to_string();
         tracing::warn!(run = %run.id, error = %msg, "prover: run failed");
         let _ = db::proof_runs::mark_failed(state.db(), run.id, &msg).await;
+        RunOutcome::Failed
+    } else {
+        RunOutcome::Succeeded
     }
-    true
 }
 
 async fn execute(state: &AppState, run: &ProofRun) -> anyhow::Result<()> {
@@ -45,17 +70,44 @@ async fn execute(state: &AppState, run: &ProofRun) -> anyhow::Result<()> {
         .prover_account
         .clone()
         .ok_or_else(|| anyhow::anyhow!("custodian has no prover_account configured"))?;
-    let stellar_source = custodian
-        .stellar_source
-        .clone()
-        .ok_or_else(|| anyhow::anyhow!("custodian has no stellar_source (CLI identity) configured"))?;
+    let stellar_source = custodian.stellar_source.clone().ok_or_else(|| {
+        anyhow::anyhow!("custodian has no stellar_source (CLI identity) configured")
+    })?;
 
     // Stage inputs into a per-run work directory.
     let work_dir = PathBuf::from(&state.config().prover.work_dir).join(run.id.to_string());
     tokio::fs::create_dir_all(&work_dir).await?;
 
-    let ledger_csv = write_ledger_csv(state, run.ledger_id, &work_dir).await?;
-    let reserves_file = write_reserves_file(state, custodian.id, &work_dir).await?;
+    // The work dir stages the customer ledger CSV and the reserve list — both
+    // sensitive. Always remove it when the run finishes, however it exits (timeout,
+    // non-zero status, or any `?` error), not only on the success path.
+    let result = staged_run(
+        state,
+        run,
+        &custodian,
+        &prover_account,
+        &stellar_source,
+        &work_dir,
+    )
+    .await;
+    if let Err(e) = clean_workdir(&work_dir).await {
+        tracing::warn!(run = %run.id, error = %e, "prover: failed to clean work dir");
+    }
+    result
+}
+
+/// The body of a run with its work dir already staged. Split out from
+/// [`execute`] so the caller can clean the work dir on every exit path.
+async fn staged_run(
+    state: &AppState,
+    run: &ProofRun,
+    custodian: &crate::domain::models::Custodian,
+    prover_account: &str,
+    stellar_source: &str,
+    work_dir: &std::path::Path,
+) -> anyhow::Result<()> {
+    let ledger_csv = write_ledger_csv(state, run.ledger_id, work_dir).await?;
+    let reserves_file = write_reserves_file(state, custodian.id, work_dir).await?;
 
     db::proof_runs::append_logs(
         state.db(),
@@ -78,22 +130,53 @@ async fn execute(state: &AppState, run: &ProofRun) -> anyhow::Result<()> {
         .arg("--reserves")
         .arg(&reserves_file)
         .arg("--out")
-        .arg(&work_dir)
+        .arg(work_dir)
         .env("APP_ID", &custodian.contract_id)
-        .env("PROVER", &prover_account)
-        .env("STELLAR_SOURCE", &stellar_source)
+        .env("PROVER", prover_account)
+        .env("STELLAR_SOURCE", stellar_source)
         .env("STELLAR_NETWORK", &custodian.network);
+    // Forward the RISC Zero prover selection so an operator can drive a remote/GPU
+    // prover (e.g. RISC0_PROVER=bonsai with BONSAI_API_KEY/BONSAI_API_URL) for a
+    // real large-scale proof without any code change — see docs/roadmap.md R3.
+    // The child already inherits the backend's environment; forwarding these
+    // explicitly keeps remote proving operable even if the inherited environment is
+    // ever cleared, and documents the contract between backend and host.
+    for key in [
+        "RISC0_PROVER",
+        "BONSAI_API_KEY",
+        "BONSAI_API_URL",
+        "RISC0_DEV_MODE",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            cmd.env(key, val);
+        }
+    }
+    // Reap the child if the timeout fires or this future is dropped.
+    cmd.kill_on_drop(true);
 
-    let output = cmd
-        .output()
+    // Per-run wall-clock cap (configurable via PROVER_TIMEOUT_SECS). Without a cap a
+    // wedged child holds its work-dir and a worker slot indefinitely; generous so a
+    // real proof never trips it. The DB-level orphan reaper is the backstop for the
+    // run row (its threshold is derived from this same value); this kills the process.
+    let prover_timeout = state.config().prover.timeout;
+    let output = tokio::time::timeout(prover_timeout, cmd.output())
         .await
+        .map_err(|_| anyhow::anyhow!("host submit timed out after {}s", prover_timeout.as_secs()))?
         .map_err(|e| anyhow::anyhow!("failed to launch host binary {host_bin}: {e}"))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    db::proof_runs::append_logs(state.db(), run.id, &stdout).await?;
+    // Cap stored log volume: keep the tail (where errors and the final summary
+    // live) so a verbose host run cannot bloat the row or memory. Parsing below
+    // still uses the full stdout.
+    db::proof_runs::append_logs(state.db(), run.id, &tail(&stdout, MAX_LOG_CHUNK)).await?;
     if !stderr.trim().is_empty() {
-        db::proof_runs::append_logs(state.db(), run.id, &format!("\n[stderr]\n{stderr}")).await?;
+        db::proof_runs::append_logs(
+            state.db(),
+            run.id,
+            &format!("\n[stderr]\n{}", tail(&stderr, MAX_LOG_CHUNK)),
+        )
+        .await?;
     }
 
     if !output.status.success() {
@@ -121,8 +204,18 @@ async fn execute(state: &AppState, run: &ProofRun) -> anyhow::Result<()> {
     .await?;
 
     // Mirror the new attestation immediately so it appears without waiting for the
-    // next indexer pass. Best-effort: the indexer is the durable path.
-    if let (Some(id), Some(root)) = (parsed.attestation_id, parsed.root) {
+    // next indexer pass. Best-effort, and ONLY when the host reported every field we
+    // would store: we never fabricate a solvency verdict (or timestamp/sequence)
+    // from a parse miss. The upsert is `ON CONFLICT DO NOTHING`, so a wrong row here
+    // would become permanent; if anything is missing we skip and let the
+    // chain-authoritative indexer fill the row from the contract.
+    if let (Some(id), Some(root), Some(solvent), Some(timestamp), Some(reserve_sequence)) = (
+        parsed.attestation_id,
+        parsed.root,
+        parsed.solvent,
+        parsed.timestamp,
+        parsed.reserve_sequence,
+    ) {
         let ledger_id = db::ledgers::find_by_root(state.db(), custodian.id, &root)
             .await?
             .map(|l| l.id);
@@ -131,11 +224,11 @@ async fn execute(state: &AppState, run: &ProofRun) -> anyhow::Result<()> {
             custodian.id,
             db::attestations::MirrorRow {
                 onchain_id: id,
-                result: parsed.solvent.unwrap_or(true),
-                timestamp: parsed.timestamp.unwrap_or(0),
+                result: solvent,
+                timestamp,
                 root,
-                prover: prover_account,
-                reserve_sequence: parsed.reserve_sequence.unwrap_or(0),
+                prover: prover_account.to_string(),
+                reserve_sequence,
                 ledger_id,
             },
         )
@@ -143,7 +236,6 @@ async fn execute(state: &AppState, run: &ProofRun) -> anyhow::Result<()> {
     }
 
     tracing::info!(run = %run.id, "prover: run succeeded");
-    let _ = clean_workdir(&work_dir).await;
     Ok(())
 }
 
@@ -159,11 +251,28 @@ async fn write_ledger_csv(
     }
     let mut csv = String::from("customer_id,balance\n");
     for e in &entries {
-        csv.push_str(&format!("{},{}\n", e.customer_id, e.balance));
+        // Escape the customer_id so a comma or newline in it cannot shift columns
+        // or inject rows — that would silently corrupt the leaf<->balance mapping
+        // the guest/contract prove over.
+        csv.push_str(&csv_field(&e.customer_id));
+        csv.push(',');
+        csv.push_str(&e.balance.to_string());
+        csv.push('\n');
     }
     let path = work_dir.join("ledger.csv");
     tokio::fs::write(&path, csv).await?;
     Ok(path)
+}
+
+/// RFC-4180 CSV field quoting: wrap a field in double quotes (doubling any
+/// embedded quote) whenever it contains a comma, quote, CR, or LF; otherwise
+/// emit it verbatim. Guarantees one field never bleeds into the next.
+fn csv_field(s: &str) -> String {
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
 }
 
 /// Write the custodian's reserve accounts (one `G...` per line) for live binding.
@@ -240,11 +349,18 @@ fn parse_host_output(stdout: &str) -> HostOutput {
     out
 }
 
+/// Return at most the last `n` BYTES of `s`, but never split a UTF-8 codepoint —
+/// slicing a `&str` mid-codepoint panics. We walk forward from the naive cut
+/// point to the next char boundary, so the result is valid UTF-8 (and at most
+/// `n` bytes long).
 fn tail(s: &str, n: usize) -> String {
     let s = s.trim();
     if s.len() <= n {
-        s.to_string()
-    } else {
-        s[s.len() - n..].to_string()
+        return s.to_string();
     }
+    let mut start = s.len() - n;
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    s[start..].to_string()
 }

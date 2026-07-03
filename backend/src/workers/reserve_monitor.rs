@@ -41,14 +41,38 @@ async fn snapshot(
         .iter()
         .map(|(a, s)| json!({ "account": a, "stroops": s }))
         .collect::<Vec<_>>());
+    let per_asset = json!(read
+        .per_asset
+        .iter()
+        .map(|(asset, amount)| json!({ "asset": asset, "amount": amount.to_string() }))
+        .collect::<Vec<_>>());
+    let total_stroops = i64::try_from(read.total_stroops)
+        .map_err(|_| anyhow::anyhow!("reserve total exceeds i64"))?;
+
+    // Skip recording when the backing is unchanged from the latest snapshot. The
+    // monitor runs on a short interval but balances rarely move, so without this
+    // the table would grow without bound storing identical rows. The ledger
+    // sequence advances every few seconds, so it is deliberately NOT part of the
+    // comparison — only the total and the per-account breakdown are. The manual
+    // operator snapshot endpoint always records, unconditionally.
+    if let Some(prev) = db::reserves::latest_snapshot(state.db(), custodian.id).await? {
+        if prev.total_stroops == total_stroops && prev.per_account == per_account {
+            tracing::debug!(
+                custodian = %custodian.slug,
+                "reserve monitor: backing unchanged, skipping snapshot"
+            );
+            return Ok(());
+        }
+    }
 
     db::reserves::insert_snapshot(
         state.db(),
         custodian.id,
         db::reserves::NewSnapshot {
             sequence: read.sequence as i64,
-            total_stroops: read.total_stroops as i64,
+            total_stroops,
             per_account,
+            per_asset,
         },
     )
     .await?;

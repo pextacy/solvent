@@ -74,3 +74,15 @@ pub async fn set_paused(db: &PgPool, id: Uuid, paused: bool) -> AppResult<()> {
         .await?;
     Ok(())
 }
+
+/// Set a custodian's subscription plan. The caller validates the plan name.
+pub async fn set_plan(db: &PgPool, id: Uuid, plan: &str) -> AppResult<Custodian> {
+    let row = sqlx::query_as::<_, Custodian>(
+        "UPDATE custodians SET plan = $2, updated_at = now() WHERE id = $1 RETURNING *",
+    )
+    .bind(id)
+    .bind(plan)
+    .fetch_one(db)
+    .await?;
+    Ok(row)
+}

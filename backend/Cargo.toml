@@ -16,8 +16,10 @@ solvent-crypto = { path = "../crypto" }
 # Async runtime + HTTP server.
 tokio = { version = "1", features = ["full"] }
 axum = { version = "0.7", features = ["macros"] }
-tower = "0.5"
-tower-http = { version = "0.6", features = ["trace", "cors", "limit"] }
+# `limit` brings in tower's ConcurrencyLimitLayer, used to cap how many requests
+# (especially the CLI-spawning on-chain reads) execute concurrently.
+tower = { version = "0.5", features = ["limit"] }
+tower-http = { version = "0.6", features = ["trace", "cors", "limit", "set-header", "timeout"] }
 
 # Database (Neon serverless Postgres). Runtime-checked queries (no compile-time
 # DATABASE_URL needed), TLS for Neon.
@@ -45,12 +47,31 @@ hex = "0.4"
 # Crypto for API-key hashing + random key material.
 sha2 = "0.10"
 rand = "0.8"
+# HMAC-SHA256 for signing outbound webhook payloads, so a receiver can verify a
+# delivery came from us and was not tampered in flight.
+hmac = "0.12"
+
+# Reserve-control proofs: verify that a custodian controls each reserve account
+# by checking an ed25519 signature (over a bound challenge) against the account's
+# public key, which `stellar-strkey` decodes from the `G...` address.
+ed25519-dalek = "2"
+stellar-strkey = "0.0.13"
 
 # Outbound HTTP (Horizon / Soroban RPC reads).
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+
+# Load a local .env into the process environment at startup (dev convenience).
+# Config still reads only from the environment; this just populates it first.
+dotenvy = "0.15"
 
 # Errors + logging.
 anyhow = "1"
 thiserror = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Trap on integer overflow even in release builds. Stroop/liability sums are
+# summed as integers across the service; an overflow must abort, not silently
+# wrap to a smaller value. Mirrors the contract's `overflow-checks` policy.
+[profile.release]
+overflow-checks = true

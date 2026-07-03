@@ -11,7 +11,7 @@ use axum::extract::{Path, State};
 use axum::Json;
 
 use crate::api::custodian_or_404;
-use crate::api::dto::{InclusionRequest, InclusionResponse};
+use crate::api::dto::{InclusionReceipt, InclusionRequest, InclusionResponse};
 use crate::db;
 use crate::domain::inclusion::{assemble_path, path_coords, path_to_scval_json, verify_inclusion};
 use crate::error::{AppError, AppResult};
@@ -37,6 +37,7 @@ pub async fn check(
             ledger_balance: None,
             root: None,
             onchain_included: None,
+            receipt: None,
         }));
     };
 
@@ -53,7 +54,8 @@ pub async fn check(
         ));
     };
 
-    let Some(entry) = db::ledgers::find_entry(state.db(), ledger.id, req.customer_id.trim()).await?
+    let Some(entry) =
+        db::ledgers::find_entry(state.db(), ledger.id, req.customer_id.trim()).await?
     else {
         return Ok(Json(InclusionResponse {
             status: "not_in_ledger".into(),
@@ -63,6 +65,7 @@ pub async fn check(
             ledger_balance: None,
             root: Some(att.root.clone()),
             onchain_included: None,
+            receipt: None,
         }));
     };
 
@@ -78,6 +81,10 @@ pub async fn check(
     let path = assemble_path(entry.leaf_index, top, &nodes)?;
     let included = verify_inclusion(entry.leaf_index, balance, &path, &att.root)?;
 
+    // The path in the contract's `InclusionStep` shape — used both for the
+    // optional on-chain re-verification and for the portable receipt below.
+    let path_scval = path_to_scval_json(&path);
+
     // Optional authoritative on-chain re-verification.
     let onchain_included = if req.onchain {
         let source = custodian
@@ -87,7 +94,6 @@ pub async fn check(
             .ok_or_else(|| {
                 AppError::Conflict("custodian has no stellar source configured".into())
             })?;
-        let path_json = path_to_scval_json(&path).to_string();
         let v = state
             .stellar()
             .check_inclusion(
@@ -95,13 +101,46 @@ pub async fn check(
                 &custodian.contract_id,
                 entry.leaf_index as u64,
                 balance,
-                &path_json,
+                &path_scval.to_string(),
             )
             .await
             .map_err(|e| AppError::Upstream(e.to_string()))?;
         Some(v)
     } else {
         None
+    };
+
+    // Build the self-contained, independently-verifiable receipt. A third party
+    // runs `onchain_verify_command` against the contract and gets the same verdict
+    // without trusting this server — the chain is the source of truth. The source
+    // account is the verifier's own; the read is a simulation that never signs.
+    let verify_source = custodian
+        .prover_account
+        .clone()
+        .or_else(|| custodian.stellar_source.clone())
+        .unwrap_or_else(|| "YOUR_STELLAR_ACCOUNT".to_string());
+    let onchain_verify_command = format!(
+        "stellar contract invoke --network {network} --source-account {source} \
+--send no --id {contract} -- check_inclusion --id {leaf} --balance {balance} --path '{path}'",
+        network = custodian.network,
+        source = verify_source,
+        contract = custodian.contract_id,
+        leaf = entry.leaf_index,
+        balance = balance,
+        path = path_scval,
+    );
+    let receipt = InclusionReceipt {
+        customer_id: req.customer_id.trim().to_string(),
+        leaf_index: entry.leaf_index,
+        balance: balance.to_string(),
+        root: att.root.clone(),
+        attestation_id: att.onchain_id,
+        reserve_sequence: att.reserve_sequence,
+        attestation_timestamp: att.timestamp,
+        contract_id: custodian.contract_id.clone(),
+        network: custodian.network.clone(),
+        path: path_scval,
+        onchain_verify_command,
     };
 
     Ok(Json(InclusionResponse {
@@ -113,5 +152,6 @@ pub async fn check(
         ledger_balance: Some(entry.balance.to_string()),
         root: Some(att.root),
         onchain_included,
+        receipt: Some(receipt),
     }))
 }

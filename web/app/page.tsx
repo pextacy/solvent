@@ -1,5 +1,8 @@
-import AttestationView from './components/AttestationView';
-import InclusionCheck from './components/InclusionCheck';
+import CoverageBanner from './components/CoverageBanner';
+import CoverageSummary from './components/CoverageSummary';
+import Differentiator from './components/Differentiator';
+import SolvencyBadge from './components/SolvencyBadge';
+import SolvencySla from './components/SolvencySla';
 
 const PIPELINE = [
   {
@@ -64,8 +67,15 @@ export default function Home() {
         </div>
       </section>
 
-      <AttestationView />
-      <InclusionCheck />
+      <CoverageBanner />
+
+      <CoverageSummary />
+
+      <SolvencySla />
+
+      <Differentiator />
+
+      <SolvencyBadge />
     </>
   );
 }

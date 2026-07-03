@@ -31,7 +31,7 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$root"
 # shellcheck disable=SC1091
-source "$root/scripts/deployments.env"
+source "$root/scripts/lib/deployments_env.sh"
 
 COUNT="${COUNT:-100}"
 RESERVES_FILE="${RESERVES_FILE:-ledger/reserves.txt}"

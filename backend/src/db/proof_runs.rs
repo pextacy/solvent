@@ -70,13 +70,16 @@ pub struct Success {
 }
 
 pub async fn mark_succeeded(db: &PgPool, id: Uuid, s: Success) -> AppResult<()> {
+    // Only a still-`running` run may transition to `succeeded`. Guards the (now
+    // very unlikely, given the reaper threshold exceeds the prover cap) case where
+    // a run was already reaped to `failed`: we must not resurrect it to succeeded.
     sqlx::query(
         r#"
         UPDATE proof_runs
         SET status = 'succeeded', finished_at = $2,
             reserve_total = $3, reserve_sequence = $4, root = $5,
             solvent = $6, onchain_attestation_id = $7
-        WHERE id = $1
+        WHERE id = $1 AND status = 'running'
         "#,
     )
     .bind(id)
@@ -101,6 +104,29 @@ pub async fn mark_failed(db: &PgPool, id: Uuid, error: &str) -> AppResult<()> {
     .execute(db)
     .await?;
     Ok(())
+}
+
+/// Reap orphaned runs: any run still `running` whose `started_at` is older than
+/// `timeout_secs` is moved to `failed`. This recovers from a prover process that
+/// died mid-run (crash, redeploy, OOM) — otherwise its run would be stuck
+/// `running` forever and the queue could stall. Returns how many were reaped.
+pub async fn reap_stuck_running(db: &PgPool, timeout_secs: i64) -> AppResult<u64> {
+    let res = sqlx::query(
+        r#"
+        UPDATE proof_runs
+        SET status = 'failed',
+            error = COALESCE(error, '') ||
+                'run exceeded the running timeout and was reaped as orphaned',
+            finished_at = now()
+        WHERE status = 'running'
+          AND started_at IS NOT NULL
+          AND started_at < now() - make_interval(secs => $1::double precision)
+        "#,
+    )
+    .bind(timeout_secs as f64)
+    .execute(db)
+    .await?;
+    Ok(res.rows_affected())
 }
 
 pub async fn find(db: &PgPool, id: Uuid) -> AppResult<Option<ProofRun>> {

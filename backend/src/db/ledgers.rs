@@ -79,12 +79,17 @@ pub async fn create_with_entries(
 /// and mark the ledger committed with its root. Idempotent: re-committing rebuilds
 /// the nodes from the same entries and yields the same root.
 pub async fn commit(db: &PgPool, ledger_id: Uuid) -> AppResult<Ledger> {
-    // Confirm the ledger exists before rebuilding its tree.
+    // Confirm the ledger exists up front so a missing one is a clear 404 (distinct
+    // from the "no entries" error below). The FOR UPDATE inside the write
+    // transaction re-checks and serializes concurrent commits.
     find(db, ledger_id)
         .await?
         .ok_or_else(|| AppError::NotFound("ledger".into()))?;
 
-    // Read entries in leaf order to build the tree deterministically.
+    // Read entries in leaf order. Entries are immutable once the ledger is created
+    // (there is no entry-mutation path), so reading them outside the write
+    // transaction is consistent — and it lets the CPU-heavy tree build run off the
+    // async runtime and off a held connection.
     let entries = sqlx::query_as::<_, LedgerEntry>(
         "SELECT customer_id, leaf_index, balance FROM ledger_entries WHERE ledger_id = $1 ORDER BY leaf_index",
     )
@@ -92,16 +97,28 @@ pub async fn commit(db: &PgPool, ledger_id: Uuid) -> AppResult<Ledger> {
     .fetch_all(db)
     .await?;
     if entries.is_empty() {
-        return Err(AppError::BadRequest("ledger has no entries to commit".into()));
+        return Err(AppError::BadRequest(
+            "ledger has no entries to commit".into(),
+        ));
     }
 
     let leaves: Vec<(u64, u64)> = entries
         .iter()
         .map(|e| (e.leaf_index as u64, e.balance as u64))
         .collect();
-    let liability: i64 = entries.iter().map(|e| e.balance).sum();
+    // Sum with overflow checking: `Iterator::sum` wraps in release builds, which
+    // would store a wrong (possibly negative) liability for a pathological ledger.
+    let liability: i64 = entries
+        .iter()
+        .try_fold(0i64, |acc, e| acc.checked_add(e.balance))
+        .ok_or_else(|| AppError::BadRequest("ledger liability total overflows i64".into()))?;
 
-    let nodes = tree_node_rows(&leaves);
+    // Build the Poseidon2 Merkle-sum tree off the async runtime: hashing ~2N nodes
+    // for a 10k-account ledger is CPU-bound and would otherwise block a tokio
+    // worker thread (and pin a pooled DB connection) for its whole duration.
+    let nodes = tokio::task::spawn_blocking(move || tree_node_rows(&leaves))
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("tree build task failed: {e}")))?;
     // The root is the single node at the top level.
     let root_hex = nodes
         .iter()
@@ -109,7 +126,16 @@ pub async fn commit(db: &PgPool, ledger_id: Uuid) -> AppResult<Ledger> {
         .map(|(_, _, hash, _)| hash.clone())
         .ok_or_else(|| AppError::Internal(anyhow::anyhow!("empty tree")))?;
 
+    // Now take the lock and write the tree in one short transaction. Lock the
+    // ledger row so two concurrent commits (a double-click, or the scheduler
+    // racing a manual run) serialize instead of interleaving on the
+    // merkle_nodes delete/insert.
     let mut tx = db.begin().await?;
+    sqlx::query_as::<_, Ledger>("SELECT * FROM ledgers WHERE id = $1 FOR UPDATE")
+        .bind(ledger_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| AppError::NotFound("ledger".into()))?;
 
     // Rebuild nodes from scratch so a re-commit is clean.
     sqlx::query("DELETE FROM merkle_nodes WHERE ledger_id = $1")

@@ -60,3 +60,18 @@ pub fn hash(token: &str) -> String {
     hasher.update(token.as_bytes());
     hex::encode(hasher.finalize())
 }
+
+/// Constant-time equality for two SHA-256 hex digests. Both inputs are outputs of
+/// [`hash`] (always 64 hex chars), so the length check leaks nothing. Avoids the
+/// first-differing-byte early exit of `String == String` on the admin-secret path.
+pub fn ct_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}

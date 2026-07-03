@@ -46,6 +46,34 @@ pub async fn list_accounts(db: &PgPool, custodian_id: Uuid) -> AppResult<Vec<Res
     Ok(rows)
 }
 
+/// Record an accepted reserve-control proof on an account. The caller has already
+/// verified the ed25519 signature; this persists it so the reserve view can show
+/// the account is control-proven and at which sequence. Returns the updated row,
+/// or `None` if the account does not belong to this custodian.
+pub async fn set_control_proof(
+    db: &PgPool,
+    custodian_id: Uuid,
+    account: &str,
+    sequence: i64,
+    signature_hex: &str,
+) -> AppResult<Option<ReserveAccount>> {
+    let row = sqlx::query_as::<_, ReserveAccount>(
+        r#"
+        UPDATE reserve_accounts
+        SET control_sequence = $3, control_signature = $4, control_verified_at = now()
+        WHERE custodian_id = $1 AND account = $2
+        RETURNING *
+        "#,
+    )
+    .bind(custodian_id)
+    .bind(account)
+    .bind(sequence)
+    .bind(signature_hex)
+    .fetch_optional(db)
+    .await?;
+    Ok(row)
+}
+
 /// Just the account id strings, for the reserve reader.
 pub async fn account_ids(db: &PgPool, custodian_id: Uuid) -> AppResult<Vec<String>> {
     Ok(list_accounts(db, custodian_id)
@@ -59,6 +87,7 @@ pub struct NewSnapshot {
     pub sequence: i64,
     pub total_stroops: i64,
     pub per_account: serde_json::Value,
+    pub per_asset: serde_json::Value,
 }
 
 pub async fn insert_snapshot(
@@ -68,8 +97,8 @@ pub async fn insert_snapshot(
 ) -> AppResult<ReserveSnapshot> {
     let row = sqlx::query_as::<_, ReserveSnapshot>(
         r#"
-        INSERT INTO reserve_snapshots (custodian_id, sequence, total_stroops, per_account)
-        VALUES ($1, $2, $3, $4)
+        INSERT INTO reserve_snapshots (custodian_id, sequence, total_stroops, per_account, per_asset)
+        VALUES ($1, $2, $3, $4, $5)
         RETURNING *
         "#,
     )
@@ -77,6 +106,7 @@ pub async fn insert_snapshot(
     .bind(s.sequence)
     .bind(s.total_stroops)
     .bind(s.per_account)
+    .bind(s.per_asset)
     .fetch_one(db)
     .await?;
     Ok(row)

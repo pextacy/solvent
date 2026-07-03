@@ -32,6 +32,11 @@ pub enum AppError {
     #[error("{0}")]
     Conflict(String),
 
+    /// A plan quota was exceeded — the action needs a higher subscription tier.
+    /// Rendered as `402 Payment Required`, the status that literally signals this.
+    #[error("{0}")]
+    PlanLimit(String),
+
     /// An upstream dependency (Stellar RPC, Horizon, the CLI) failed.
     #[error("upstream error: {0}")]
     Upstream(String),
@@ -49,6 +54,7 @@ impl AppError {
             AppError::Forbidden => StatusCode::FORBIDDEN,
             AppError::NotFound(_) => StatusCode::NOT_FOUND,
             AppError::Conflict(_) => StatusCode::CONFLICT,
+            AppError::PlanLimit(_) => StatusCode::PAYMENT_REQUIRED,
             AppError::Upstream(_) => StatusCode::BAD_GATEWAY,
             AppError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -65,8 +71,11 @@ impl IntoResponse for AppError {
                 "internal server error".to_string()
             }
             AppError::Upstream(e) => {
-                tracing::warn!(error = %e, "upstream error");
-                self.to_string()
+                // Log the full upstream detail (CLI/Horizon stderr, RPC errors)
+                // server-side, but never leak it to the caller — return a generic
+                // message so internal endpoints/identities are not exposed.
+                tracing::warn!(error = %e, "upstream service error");
+                "upstream service error".to_string()
             }
             _ => self.to_string(),
         };

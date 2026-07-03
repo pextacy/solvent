@@ -13,15 +13,18 @@
 #      (crypto cross-check against the zkhash reference).
 #   2. Runs the contract's Phase 5 inclusion tests (included -> true,
 #      wrong balance / excluded -> false; empty state -> false).
-#   3. Builds the tree over a generated ledger and emits web/db/seed.sql, printing
+#   3. Builds the tree over a generated ledger and emits seed.sql, printing
 #      the commitment root the operator must match against the on-chain attestation.
 #
 # What it deliberately does NOT do: produce a real STARK/Groth16 proof or write a
 # fresh attestation on-chain (the project-wide deferred heavy step), or scale to
-# 10k and record timing (a measured run, not a code check). To serve real
-# inclusion paths from the running web app, load the emitted SQL into Neon:
-#   psql "$DATABASE_URL" -f web/db/schema.sql
-#   psql "$DATABASE_URL" -f web/db/seed.sql
+# 10k and record timing (a measured run, not a code check).
+#
+# The normal ingestion path is the backend operator API (it owns Neon and runs its
+# own migrations). This standalone seed.sql is for offline/manual loading; the
+# backend schema lives at backend/migrations/0001_init.sql:
+#   psql "$DATABASE_URL" -f backend/migrations/0001_init.sql
+#   psql "$DATABASE_URL" -f seed.sql
 #
 # Env:
 #   COUNT   customer count for the exported ledger (default 100)
@@ -55,11 +58,11 @@ echo "== build host + ledger generator =="
 
 echo "== generate $COUNT-account ledger and export the Merkle nodes for Neon =="
 ledger/target/release/gen-ledger --count "$COUNT" --seed 1 > "$data/ledger.csv"
-host/target/release/solvent export --ledger "$data/ledger.csv" --out web/db/seed.sql
+host/target/release/solvent export --ledger "$data/ledger.csv" --out seed.sql
 
 echo
 echo "== Phase 5 checks passed =="
 echo "Inclusion is proven on-chain (included -> true, excluded -> false), the"
-echo "contract's Poseidon2 matches the guest's, and web/db/seed.sql is written."
+echo "contract's Poseidon2 matches the guest's, and seed.sql is written."
 echo "The printed export root above must equal the on-chain attestation root for"
 echo "this same ledger; load schema.sql + seed.sql into Neon to serve live paths."

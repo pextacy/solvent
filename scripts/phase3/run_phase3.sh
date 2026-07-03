@@ -23,7 +23,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
 cd "$root"
 # shellcheck disable=SC1091
-source "$root/scripts/deployments.env"
+source "$root/scripts/lib/deployments_env.sh"
 
 PROVE_COUNT="${PROVE_COUNT:-8}"
 SEQ="${SEQ:-12345}"
@@ -44,7 +44,7 @@ if [ "${DEPLOY:-0}" = "1" ]; then
   # it rewrites APP_ID in deployments.env, which we then re-source.
   bash "$root/scripts/phase1/deploy.sh"
   # shellcheck disable=SC1091
-  source "$root/scripts/deployments.env"
+  source "$root/scripts/lib/deployments_env.sh"
 fi
 
 echo "== generate $PROVE_COUNT-account ledger =="

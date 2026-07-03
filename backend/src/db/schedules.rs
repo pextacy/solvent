@@ -39,10 +39,7 @@ pub async fn upsert(
     Ok(row)
 }
 
-pub async fn find_for_custodian(
-    db: &PgPool,
-    custodian_id: Uuid,
-) -> AppResult<Option<Schedule>> {
+pub async fn find_for_custodian(db: &PgPool, custodian_id: Uuid) -> AppResult<Option<Schedule>> {
     let row = sqlx::query_as::<_, Schedule>("SELECT * FROM schedules WHERE custodian_id = $1")
         .bind(custodian_id)
         .fetch_optional(db)
@@ -62,20 +59,32 @@ pub async fn due(db: &PgPool, now: DateTime<Utc>) -> AppResult<Vec<Schedule>> {
     Ok(rows)
 }
 
-/// Record that a schedule fired and set its next fire time.
-pub async fn mark_fired(
+/// Atomically claim a due schedule by advancing its fire time, but ONLY if it has
+/// not been advanced since the caller read it (a compare-and-swap on
+/// `next_run_at`). Returns `true` if this caller won the claim.
+///
+/// This is what makes the scheduler safe to run on more than one instance: every
+/// instance reads the same `due()` set, but the database lets exactly one win the
+/// CAS for a given fire. Losers get `false` and must not enqueue, so a schedule
+/// fires once even with no leader election. It is also crash-safe: the schedule is
+/// advanced as part of the claim, so a crash after claiming skips at most one fire
+/// rather than wedging the schedule or firing it twice.
+pub async fn claim_due(
     db: &PgPool,
     id: Uuid,
+    expected_next_run_at: DateTime<Utc>,
     last_run_at: DateTime<Utc>,
     next_run_at: Option<DateTime<Utc>>,
-) -> AppResult<()> {
-    sqlx::query(
-        "UPDATE schedules SET last_run_at = $2, next_run_at = $3, updated_at = now() WHERE id = $1",
+) -> AppResult<bool> {
+    let res = sqlx::query(
+        "UPDATE schedules SET last_run_at = $3, next_run_at = $4, updated_at = now() \
+         WHERE id = $1 AND next_run_at = $2",
     )
     .bind(id)
+    .bind(expected_next_run_at)
     .bind(last_run_at)
     .bind(next_run_at)
     .execute(db)
     .await?;
-    Ok(())
+    Ok(res.rows_affected() == 1)
 }
